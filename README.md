@@ -10,8 +10,11 @@ Built on **Python 3.13 / FastAPI / SQLite** and **React / TypeScript / MapLibre 
 
 ![Redeemed Intelligence Command Center](docs/screenshots/command_center.png)
 
-### Wideband 0–64 MHz Web-888 Reception & Direct Drag-and-Drop Passband Control
-![Wideband 42 MHz Waterfall and Draggable Passband](docs/screenshots/wideband_42mhz_passband.png)
+### Mission Launcher, Compact Spectrum Strip & Contained Layer Stack
+![Standby Mission Launcher and Contained Map Layer Presets](docs/screenshots/standby_missions.png)
+
+### Decluttered 2-Row Tuner, Wideband 0–64 MHz Auto-Switch & Direct Passband Control
+![Live 40 MHz Auto-Switched Web-888 Waterfall and Decluttered Tuner](docs/screenshots/wideband_42mhz_passband.png)
 
 ### Resizable Live-Caption Decoder Dock & Real-Time Multi-Language Translation
 ![Resizable Right Dock with Live Translated Radio Captions](docs/screenshots/live_captions_dock.png)
@@ -21,8 +24,8 @@ Built on **Python 3.13 / FastAPI / SQLite** and **React / TypeScript / MapLibre 
 ## Core Capabilities
 
 ### 1. Live Global Full-Spectrum RF Analyzer (`backend/modules/rf/`, `frontend/src/modules/rf/`)
-- **Federated Global SDR Network**: Live directory of **969+ global receivers** across KiwiSDR, wideband **Web-888 (0–64 MHz)**, downconverted VHF-Low/2m nodes, PhantomSDR/WebSDR federation, and user-added SQLite custom receivers — with automatic **Web-888 / Open-API long-lived receiver prioritization**, 8-SDR auto-failover, and 1-click **Auto-Hop**.
-- **60 FPS Binary WebSocket Streaming (`/ws/rf/stream`)**: Direct paired `W/F` waterfall (4,120-byte float32 dBm frames) + `SND` audio (12 kHz little-endian int16 PCM + calibrated S-meter) with DPR-scaled FFT/Waterfall canvas, **direct click-and-drag passband skirt & VFO tuning**, **interactive audio passband STFT bar**, jitter-buffered Web Audio playback, live WAV recording, PNG snapshots, and an explicit full-spectrum simulated signal generator.
+- **Federated Global SDR Network**: Live directory of **969+ global receivers** across KiwiSDR, wideband **Web-888 (0–64 MHz)**, downconverted VHF-Low/2m nodes, PhantomSDR/WebSDR federation, and user-added SQLite custom receivers — with **4-card Mission Launcher** on standby, automatic **Web-888 / Open-API long-lived receiver prioritization**, live handshake band verification (skipping stale-directory nodes), **1-click out-of-band SDR auto-switch**, 8-SDR auto-failover, and **Auto-Hop**.
+- **60 FPS Binary WebSocket Streaming (`/ws/rf/stream`)**: Direct paired `W/F` waterfall (4,120-byte float32 dBm frames) + `SND` audio (12 kHz little-endian int16 PCM + calibrated S-meter) with DPR-scaled FFT/Waterfall canvas, decluttered 2-row tuner bar (`Presets ▾` and `DSP & Tools ▾` popovers, smart mode hints, keyboard shortcuts `?` / `[` `]` / `Esc`), **direct click-and-drag passband skirt & VFO tuning**, **interactive audio passband STFT bar**, jitter-buffered Web Audio playback, live WAV recording, PNG snapshots, and an explicit full-spectrum simulated signal generator.
 - **3 Hz – 300 GHz Full-Spectrum Intelligence**: Gapless 11-band ITU allocation database (ELF through EHF), 104+ OSINT & Radio Astronomy sub-allocations (including **Jupiter Decametric Emissions / Radio JOVE 20.1 MHz & 40 MHz**, **6m 50–54 MHz**, HFGCS, VOLMET, Airband, Marine VHF, ADS-B, QO-100), live **SatNOGS** ground stations & active orbital transmitters, live **EiBi** shortwave schedule (`on_air_now` UTC tracking), curated global repeaters + CHIRP/RepeaterBook CSV import + RepeaterBook API connector, and spatial nearest-SDR matching (HF skywave vs VHF/UHF line-of-sight).
 
 ### 2. Universal 14-Mode Pure-DSP Radio Decoders, Live Whisper STT & 58-Language Translator (`backend/modules/decoders/`)

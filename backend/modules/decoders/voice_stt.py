@@ -77,6 +77,60 @@ _ALWAYS_DROP_HALLUCINATIONS: frozenset[str] = frozenset(
     }
 )
 
+# Multilingual music-break / YouTube / broadcast subtitle-credit hallucination substrings
+# (checked case-insensitively & whitespace-collapsed on short boilerplate segments <= 90 chars)
+_HALLUCINATION_SUBSTRINGS: tuple[str, ...] = (
+    # Chinese (Simplified & Traditional)
+    "字幕by",
+    "字幕由",
+    "字幕提供",
+    "字幕制作",
+    "字幕製作",
+    "字幕组",
+    "字幕組",
+    "中文字幕",
+    "请不吝点赞",
+    "請不吝點讚",
+    "订阅",
+    "訂閱",
+    "感谢观看",
+    "感謝觀看",
+    "谢谢观看",
+    "謝謝觀看",
+    "谢谢收看",
+    "感谢收看",
+    "优优独播剧场",
+    "明镜与点点",
+    # Korean
+    "mbc 뉴스",
+    "sbs 뉴스",
+    "kbs 뉴스",
+    "구독과 좋아요",
+    "시청해주셔서 감사합니다",
+    # French / Spanish / Portuguese / Italian / German
+    "sous-titres",
+    "sous titres",
+    "subtítulos por",
+    "subtitulos por",
+    "legendas por",
+    "sottotitoli",
+    "untertitel von",
+    # Russian / Ukrainian
+    "редактор субтитров",
+    "субтитры",
+    "продолжение следует",
+    "подписывайтесь на канал",
+    "спасибо за просмотр",
+    # English / Global subtitle corpora
+    "subtitles by",
+    "captioned by",
+    "amara.org",
+    "amara org",
+    "thanks for watching",
+    "thank you for watching",
+    "please subscribe",
+)
+
 _LOW_CONF_HALLUCINATIONS: frozenset[str] = frozenset(
     {
         "thank you",
@@ -235,9 +289,19 @@ def _filter_whisper_segments(segments: list[dict[str, Any]]) -> tuple[str, float
         if _is_gibberish_or_mixed_script(raw_text):
             filtered += 1
             continue
-        # Always drop obvious YouTube/subtitle-corpus hallucination artifacts
-        if norm in _ALWAYS_DROP_HALLUCINATIONS or any(
-            marker in norm for marker in ("subtitles by", "amara org", "mbc 뉴스", "thanks for watching")
+        # Always drop obvious YouTube / music-break / multilingual subtitle-credit hallucinations
+        low_raw = raw_text.lower()
+        compact_raw = re.sub(r"\s+", "", low_raw)
+        is_short_boilerplate = len(raw_text) <= 90
+        if (
+            norm in _ALWAYS_DROP_HALLUCINATIONS
+            or (
+                is_short_boilerplate
+                and any(
+                    (marker in low_raw) or (marker in norm) or (marker.replace(" ", "") in compact_raw)
+                    for marker in _HALLUCINATION_SUBSTRINGS
+                )
+            )
         ):
             filtered += 1
             continue

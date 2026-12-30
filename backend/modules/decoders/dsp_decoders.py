@@ -2663,8 +2663,8 @@ def classify_signal(
                 f"Narrowband on-off keyed carrier at {peak_hz:.0f} Hz "
                 f"(mod index {mod_index:.2f}, off-duty {off_fraction * 100:.0f}%) — Morse / CW."
             )
-        elif mod_index < 0.14 and bw_20db <= 60.0:
-            if peak_hz < 270.0:
+        elif (mod_index < 0.14 and bw_20db <= 60.0) or peak_hz < 400.0:
+            if peak_hz < 270.0 and bw_20db <= 60.0:
                 classification = "Tone / Beacon"
                 recommended_mode = "ctcss"
                 confidence = 0.90
@@ -2672,8 +2672,8 @@ def classify_signal(
             else:
                 classification = "Tone / Beacon"
                 recommended_mode = "classify"
-                confidence = 0.90
-                note = f"Unmodulated continuous carrier / beacon at {peak_hz:.1f} Hz."
+                confidence = 0.85
+                note = f"Low-frequency carrier / hum at {peak_hz:.1f} Hz (-20 dB BW {bw_20db:.0f} Hz)."
         else:
             classification = "PSK31 / Narrowband Digital"
             recommended_mode = "psk31"

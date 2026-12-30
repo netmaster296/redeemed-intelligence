@@ -80,7 +80,7 @@ export const SignalIntelPanel: React.FC = () => {
 
   const tuneToReceiver = useIntelStore((s) => s.tuneToReceiver);
   const selectReceiver = useIntelStore((s) => s.selectReceiver);
-  const setTunedFreq = useIntelStore((s) => s.setTunedFreq);
+  const smartTuneOrAutoHop = useIntelStore((s) => s.smartTuneOrAutoHop);
   const setDemodMode = useIntelStore((s) => s.setDemodMode);
   const setBandFilter = useIntelStore((s) => s.setBandFilter);
   const setTargetPin = useIntelStore((s) => s.setTargetPin);
@@ -278,8 +278,10 @@ export const SignalIntelPanel: React.FC = () => {
   }, [satnogsTransmitters, repQuery]);
 
   const handleSelectRepeater = (rep: Repeater) => {
-    setTunedFreq(rep.freq_hz);
-    setDemodMode(inferDemodMode(rep.mode, rep.freq_hz));
+    const mode = inferDemodMode(rep.mode, rep.freq_hz);
+    const anchor =
+      rep.lat !== null && rep.lon !== null ? { lat: rep.lat, lon: rep.lon } : undefined;
+    smartTuneOrAutoHop(rep.freq_hz, mode, anchor, { reason: rep.callsign || rep.name });
     if (rep.lat !== null && rep.lon !== null) {
       setTargetPin(rep.lat, rep.lon);
       flyToLocation(rep.lat, rep.lon, 7);
@@ -289,8 +291,9 @@ export const SignalIntelPanel: React.FC = () => {
   const handleSelectSatTx = (tx: SatnogsTransmitter) => {
     const freq = tx.downlink_low ?? tx.uplink_low;
     if (!freq) return;
-    setTunedFreq(freq);
-    setDemodMode(inferDemodMode(tx.mode, freq));
+    smartTuneOrAutoHop(freq, inferDemodMode(tx.mode, freq), undefined, {
+      reason: tx.satellite_name || tx.description,
+    });
   };
 
   // Tab 4: EiBi Live Schedule
@@ -336,16 +339,36 @@ export const SignalIntelPanel: React.FC = () => {
   }, [activeTab, loadEibi]);
 
   const handleSelectEibi = (entry: EibiEntry) => {
-    setTunedFreq(entry.freq_hz);
-    const label = `${entry.station} ${entry.remarks ?? ''}`.toLowerCase();
-    const isUtility =
+    const label = `${entry.station} ${entry.remarks ?? ''} ${entry.language ?? ''}`.toLowerCase();
+    let mode: DemodMode = 'am';
+    if (
+      label.includes('-cw') ||
+      /\bcw\b/.test(label) ||
+      label.includes('morse') ||
+      label.includes('beacon') ||
+      entry.freq_hz < 150_000
+    ) {
+      mode = 'cw';
+    } else if (label.includes('lsb')) {
+      mode = 'lsb';
+    } else if (
       label.includes('volmet') ||
       label.includes('hfdl') ||
       label.includes('meteo') ||
       label.includes('stanag') ||
       label.includes('utility') ||
-      label.includes('buzzer');
-    setDemodMode(isUtility ? 'usb' : 'am');
+      label.includes('buzzer') ||
+      label.includes('ale') ||
+      label.includes('rtty') ||
+      label.includes('navtex') ||
+      label.includes('wefax') ||
+      label.includes('fax') ||
+      label.includes('usb') ||
+      label.includes('hfgcs')
+    ) {
+      mode = 'usb';
+    }
+    smartTuneOrAutoHop(entry.freq_hz, mode, undefined, { reason: entry.station });
   };
 
   // Tab 5: Intercepts filter
@@ -367,8 +390,9 @@ export const SignalIntelPanel: React.FC = () => {
     if (matchedRx) {
       tuneToReceiver(matchedRx, bm.freq_hz, mode);
     } else {
-      setTunedFreq(bm.freq_hz);
-      setDemodMode(mode);
+      const anchor =
+        bm.lat != null && bm.lon != null ? { lat: bm.lat, lon: bm.lon } : undefined;
+      smartTuneOrAutoHop(bm.freq_hz, mode, anchor, { reason: bm.title });
     }
     if (bm.lat != null && bm.lon != null) {
       flyToLocation(bm.lat, bm.lon, 6);

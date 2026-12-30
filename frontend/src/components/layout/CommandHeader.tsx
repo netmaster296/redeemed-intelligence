@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Columns2,
+  HelpCircle,
   Map as MapIcon,
   PanelRightClose,
   PanelRightOpen,
@@ -66,6 +67,8 @@ export const CommandHeader: React.FC = () => {
 
   const setLayoutMode = useIntelStore((s) => s.setLayoutMode);
   const setRightDockOpen = useIntelStore((s) => s.setRightDockOpen);
+  const setHelpOpen = useIntelStore((s) => s.setHelpOpen);
+  const helpOpen = useIntelStore((s) => s.helpOpen);
   const setTheme = useIntelStore((s) => s.setTheme);
   const setTunedFreq = useIntelStore((s) => s.setTunedFreq);
   const tuneToReceiver = useIntelStore((s) => s.tuneToReceiver);
@@ -505,6 +508,23 @@ export const CommandHeader: React.FC = () => {
           ) : (
             <PanelRightOpen className="h-3.5 w-3.5" />
           )}
+        </button>
+
+        {/* Quick Guide & Shortcuts Help Button */}
+        <button
+          type="button"
+          onClick={() => setHelpOpen(!helpOpen)}
+          data-testid="help-guide-btn"
+          className="flex h-[26px] w-[26px] items-center justify-center rounded border transition-colors hover:border-gold"
+          style={{
+            background: helpOpen ? 'var(--header-accent)' : 'var(--paper)',
+            borderColor: helpOpen ? 'var(--header-accent)' : 'var(--rule)',
+            color: helpOpen ? 'var(--gold-fg)' : 'var(--header-accent)',
+          }}
+          title="Operator Quick Guide & Keyboard Shortcuts (?)"
+          aria-label="Open Operator Quick Guide and Shortcuts"
+        >
+          <HelpCircle className="h-3.5 w-3.5" />
         </button>
 
         {/* GuerrillaCite Theme Switcher */}

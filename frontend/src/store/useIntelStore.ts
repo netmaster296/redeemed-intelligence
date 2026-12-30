@@ -16,6 +16,7 @@ import {
   type LayoutMode,
   type MapLayerId,
   type MapLayerState,
+  type MapPresetId,
   type OsintAircraftMode,
   type OsintEventCategory,
   type OsintSatelliteGroup,
@@ -27,6 +28,7 @@ import {
   type SatnogsStation,
   type SatnogsTransmitter,
   type SdrReceiver,
+  type SmartTuneResult,
   type SpectrumBandsResponse,
   type StreamDriver,
   type StreamReceiverInfo,
@@ -299,6 +301,11 @@ export interface IntelStoreState {
   rightDockOpen: boolean;
   settingsOpen: boolean;
   interceptLogOpen: boolean;
+  helpOpen: boolean;
+  activeMapPreset: MapPresetId | null;
+  quickDecodeRequestedSeq: number;
+  quickDecodeRequestedMode: string | null;
+  quickDecodeRequestedTranslate: boolean | null;
   baseMap: BaseMapStyle;
   layers: Record<MapLayerId, MapLayerState>;
   mapCenter: GeoPoint;
@@ -323,6 +330,13 @@ export interface IntelStoreState {
   disconnectStream: () => void;
   selectReceiver: (rx: SdrReceiver | null) => void;
   setTunedFreq: (hz: number) => void;
+  smartTuneOrAutoHop: (
+    freqHz: number,
+    mode?: DemodMode,
+    anchor?: GeoPoint | null,
+    opts?: { passband?: Passband; reason?: string },
+  ) => SmartTuneResult;
+  requestQuickDecode: (mode?: string, opts?: { autoTranslate?: boolean }) => void;
   setDemodMode: (mode: DemodMode) => void;
   setPassband: (low: number, high: number) => void;
   setSmeterDbm: (dbm: number | null) => void;
@@ -376,6 +390,9 @@ export interface IntelStoreState {
   setRightDockOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setInterceptLogOpen: (open: boolean) => void;
+  setHelpOpen: (open: boolean) => void;
+  applyMapPreset: (preset: MapPresetId) => void;
+  clearExtraLayers: () => void;
   setBaseMap: (style: BaseMapStyle) => void;
   setMapCenter: (lat: number, lon: number) => void;
   toggleLayer: (layer: MapLayerId) => void;
@@ -438,6 +455,11 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
   rightDockOpen: true,
   settingsOpen: false,
   interceptLogOpen: false,
+  helpOpen: false,
+  activeMapPreset: 'rf',
+  quickDecodeRequestedSeq: 0,
+  quickDecodeRequestedMode: null,
+  quickDecodeRequestedTranslate: null,
   baseMap: 'dark',
   layers: {
     receivers: { visible: true, opacity: 0.95 },
@@ -680,6 +702,117 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
         });
     }, 450);
   },
+
+  smartTuneOrAutoHop: (freqHz, mode, anchor, opts) => {
+    const cur = get();
+    const clamped = Math.max(3, Math.min(300_000_000_000, Math.round(freqHz)));
+    const nextMode = mode ?? cur.demodMode;
+    const nextPassband: Passband = opts?.passband
+      ? {
+          low: Math.round(opts.passband.low),
+          high: Math.round(opts.passband.high),
+        }
+      : mode !== undefined
+        ? { ...DEFAULT_PASSBANDS[mode] }
+        : cur.passband;
+
+    // Update VFO frequency/mode/passband immediately
+    set({
+      tunedFreqHz: clamped,
+      demodMode: nextMode,
+      passband: nextPassband,
+    });
+
+    // Keep target pin receiver matches fresh (debounced) if pinned
+    cancelPendingFreqMatch();
+    if (cur.targetPin) {
+      freqMatchDebounceTimer = setTimeout(() => {
+        freqMatchDebounceTimer = null;
+        const latest = get();
+        const pin = latest.targetPin;
+        if (!pin) return;
+        const reqSeq = ++matchRequestSeq;
+        api
+          .matchReceivers(latest.tunedFreqHz, pin.lat, pin.lon, 15)
+          .then((res) => {
+            if (reqSeq === matchRequestSeq && get().targetPin) {
+              set({ matchedReceivers: res.matches });
+            }
+          })
+          .catch(() => {
+            // non-fatal background update
+          });
+      }, 450);
+    }
+
+    const effectiveAnchor = anchor ?? cur.targetPin ?? cur.mapCenter;
+    const isLiveSession =
+      (cur.streamState === 'connected' || cur.streamState === 'connecting') &&
+      !cur.isSimulated &&
+      cur.activeStreamReceiver !== null;
+
+    if (isLiveSession && cur.activeStreamReceiver) {
+      const rx = cur.activeStreamReceiver;
+      const info = cur.streamReceiverInfo;
+      const rxMin = info?.freq_min_hz ?? rx.freq_min_hz;
+      const rxMax =
+        info?.freq_max_hz ??
+        (info?.bandwidth_hz
+          ? (info.freq_offset_hz ?? 0) + info.bandwidth_hz
+          : rx.freq_max_hz);
+      const outOfBand = clamped < rxMin || clamped > rxMax;
+
+      if (outOfBand) {
+        const candidates = rankStreamableCandidates(
+          cur.receivers,
+          cur.matchedReceivers,
+          clamped,
+          8,
+          effectiveAnchor,
+        );
+        if (candidates.length > 0) {
+          get().startAutoConnect(candidates, clamped, nextMode);
+          if (opts?.passband) {
+            set({ passband: nextPassband });
+          }
+          return {
+            switched: true,
+            receiverName: candidates[0].name,
+            noCoverage: false,
+            reason: opts?.reason,
+          };
+        }
+        return {
+          switched: false,
+          noCoverage: true,
+          reason: opts?.reason,
+        };
+      }
+      return { switched: false, noCoverage: false, reason: opts?.reason };
+    }
+
+    // Standby or simulated: report whether any public streamable SDR covers the target freq
+    const candidates = rankStreamableCandidates(
+      cur.receivers,
+      cur.matchedReceivers,
+      clamped,
+      1,
+      effectiveAnchor,
+    );
+    return {
+      switched: false,
+      noCoverage: cur.receivers.length > 0 && candidates.length === 0,
+      reason: opts?.reason,
+    };
+  },
+
+  requestQuickDecode: (mode, opts) =>
+    set((s) => ({
+      quickDecodeRequestedSeq: s.quickDecodeRequestedSeq + 1,
+      quickDecodeRequestedMode: mode ?? 'auto',
+      quickDecodeRequestedTranslate:
+        opts?.autoTranslate !== undefined ? opts.autoTranslate : null,
+    })),
 
   setDemodMode: (mode) =>
     set({
@@ -1064,12 +1197,87 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
   setRightDockOpen: (open) => set({ rightDockOpen: open }),
   setSettingsOpen: (open) => set({ settingsOpen: open }),
   setInterceptLogOpen: (open) => set({ interceptLogOpen: open }),
+  setHelpOpen: (open) => set({ helpOpen: open }),
+
+  applyMapPreset: (preset) => {
+    const cur = get();
+    const osintReady = Boolean(cur.health?.routers?.osint_http);
+    const intelReady = Boolean(cur.health?.routers?.intel_http);
+
+    const presetOn: Record<MapPresetId, MapLayerId[]> = {
+      rf: ['receivers', 'satnogs', 'repeaters', 'terminator', 'propagation'],
+      military: ['aircraft', 'events', 'satellites', 'intel', 'terminator', 'receivers'],
+      maritime: ['vessels', 'cables', 'repeaters', 'receivers', 'terminator'],
+      space: ['satellites', 'satnogs', 'intel', 'terminator'],
+    };
+
+    const enabledSet = new Set<MapLayerId>(presetOn[preset]);
+    const nextLayers: Record<MapLayerId, MapLayerState> = { ...cur.layers };
+    for (const id of Object.keys(nextLayers) as MapLayerId[]) {
+      const wantsOn = enabledSet.has(id);
+      const isOsintLayer =
+        id === 'aircraft' ||
+        id === 'vessels' ||
+        id === 'events' ||
+        id === 'satellites' ||
+        id === 'cables';
+      const allowed =
+        id === 'intel' ? intelReady : isOsintLayer ? osintReady : true;
+      nextLayers[id] = {
+        ...nextLayers[id],
+        visible: wantsOn && allowed,
+      };
+    }
+
+    const patch: Partial<IntelStoreState> = {
+      layers: nextLayers,
+      activeMapPreset: preset,
+    };
+    if (preset === 'military') {
+      patch.aircraftMode = 'mil';
+      patch.satelliteGroup = 'military';
+    } else if (preset === 'space') {
+      patch.satelliteGroup = 'all';
+    }
+    set(patch);
+
+    const st = get();
+    if (nextLayers.aircraft.visible) void st.refreshAircraft();
+    if (nextLayers.vessels.visible) void st.refreshVessels();
+    if (nextLayers.events.visible) void st.refreshEvents();
+    if (nextLayers.satellites.visible) void st.refreshSatellites();
+    if (nextLayers.cables.visible && st.cablesGeo.features.length === 0) {
+      void st.refreshCables();
+    }
+    if (nextLayers.intel.visible) void st.refreshIntelReleases(false);
+  },
+
+  clearExtraLayers: () => {
+    const cur = get();
+    const keepOn = new Set<MapLayerId>(['receivers', 'terminator', 'propagation']);
+    const nextLayers: Record<MapLayerId, MapLayerState> = { ...cur.layers };
+    for (const id of Object.keys(nextLayers) as MapLayerId[]) {
+      nextLayers[id] = {
+        ...nextLayers[id],
+        visible: keepOn.has(id),
+      };
+    }
+    set({
+      layers: nextLayers,
+      activeMapPreset: null,
+      bandFilter: null,
+      satelliteTrackGeo: { type: 'FeatureCollection', features: [] },
+      activeSatelliteTrackMeta: null,
+    });
+  },
+
   setBaseMap: (style) => set({ baseMap: style }),
   setMapCenter: (lat, lon) => set({ mapCenter: { lat, lon } }),
 
   toggleLayer: (layer) => {
     const nextVisible = !get().layers[layer].visible;
     set((s) => ({
+      activeMapPreset: null,
       layers: {
         ...s.layers,
         [layer]: {

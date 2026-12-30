@@ -47,6 +47,8 @@ export interface WaterfallCanvasHandle {
   pushFrame: (frame: WaterfallFrameData) => void;
   resetPeakHold: () => void;
   autoLevel: () => { minDb: number; maxDb: number } | null;
+  findPeakNear: (centerHz: number, halfWindowHz?: number) => { freqHz: number; dbm: number } | null;
+  findStrongestPeakInView: (minHz?: number, maxHz?: number) => { freqHz: number; dbm: number } | null;
   clearWaterfall: () => void;
   exportSnapshotPng: (filename?: string) => string | null;
 }
@@ -474,6 +476,87 @@ export const WaterfallCanvas = forwardRef<WaterfallCanvasHandle, WaterfallCanvas
         const minDb = Math.max(-145, Math.min(-25, Math.floor(p10 - 6)));
         const maxDb = Math.max(minDb + 20, Math.min(10, Math.ceil(p98 + 14)));
         return { minDb, maxDb };
+      },
+
+      findPeakNear(centerHz: number, halfWindowHz = 4000) {
+        const s = stateRef.current;
+        if (!s.hasData || s.liveBins.length < 8 || s.spanHz <= 0) return null;
+        const n = s.liveBins.length;
+        const minHz = Math.max(s.startHz, centerHz - halfWindowHz);
+        const maxHz = Math.min(s.startHz + s.spanHz, centerHz + halfWindowHz);
+        if (maxHz <= minHz) return null;
+
+        const iMin = Math.max(0, Math.floor(((minHz - s.startHz) / s.spanHz) * n));
+        const iMax = Math.min(n - 1, Math.ceil(((maxHz - s.startHz) / s.spanHz) * n));
+        if (iMax < iMin) return null;
+
+        let bestIdx = iMin;
+        let bestVal = -Infinity;
+        for (let i = iMin; i <= iMax; i++) {
+          const v = s.liveBins[i];
+          if (Number.isFinite(v) && v > bestVal) {
+            bestVal = v;
+            bestIdx = i;
+          }
+        }
+        if (!Number.isFinite(bestVal)) return null;
+
+        // Parabolic sub-bin interpolation for crisp carrier centering
+        let offset = 0;
+        if (bestIdx > 0 && bestIdx < n - 1) {
+          const a = s.liveBins[bestIdx - 1];
+          const b = s.liveBins[bestIdx];
+          const c = s.liveBins[bestIdx + 1];
+          const denom = a - 2 * b + c;
+          if (Math.abs(denom) > 1e-6) {
+            offset = Math.max(-0.5, Math.min(0.5, (0.5 * (a - c)) / denom));
+          }
+        }
+        const rawFreq = s.startHz + ((bestIdx + 0.5 + offset) / n) * s.spanHz;
+        const snapped = Math.max(3, Math.round(rawFreq / 10) * 10);
+        return { freqHz: snapped, dbm: bestVal };
+      },
+
+      findStrongestPeakInView(minHz?: number, maxHz?: number) {
+        const s = stateRef.current;
+        if (!s.hasData || s.liveBins.length < 16 || s.spanHz <= 0) return null;
+        const n = s.liveBins.length;
+        const viewEnd = s.startHz + s.spanHz;
+        // Skip extreme DC / rolloff edges and avoid <500 kHz VLF noise slope on full 0-30 MHz view
+        const defaultMin = s.startHz < 500_000 && s.spanHz > 10_000_000
+          ? 500_000
+          : s.startHz + s.spanHz * 0.03;
+        const defaultMax = viewEnd - s.spanHz * 0.03;
+        const lo = Math.max(s.startHz, minHz ?? defaultMin);
+        const hi = Math.min(viewEnd, maxHz ?? defaultMax);
+        if (hi <= lo) return null;
+
+        const iMin = Math.max(1, Math.floor(((lo - s.startHz) / s.spanHz) * n));
+        const iMax = Math.min(n - 2, Math.ceil(((hi - s.startHz) / s.spanHz) * n));
+        if (iMax <= iMin) return null;
+
+        let bestIdx = iMin;
+        let bestScore = -Infinity;
+        let bestDb = -Infinity;
+        for (let i = iMin; i <= iMax; i++) {
+          const v = s.liveBins[i];
+          if (!Number.isFinite(v)) continue;
+          // Local neighborhood baseline prevents locking onto broad low-freq noise slopes
+          const leftFloor = s.liveBins[Math.max(0, i - 6)];
+          const rightFloor = s.liveBins[Math.min(n - 1, i + 6)];
+          const localFloor = 0.5 * (leftFloor + rightFloor);
+          const prominence = v - localFloor;
+          const score = prominence * 1.4 + v * 0.35;
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = i;
+            bestDb = v;
+          }
+        }
+        if (!Number.isFinite(bestDb)) return null;
+        const rawFreq = s.startHz + ((bestIdx + 0.5) / n) * s.spanHz;
+        const snapped = Math.max(3, Math.round(rawFreq / 100) * 100);
+        return { freqHz: snapped, dbm: bestDb };
       },
 
       clearWaterfall() {
@@ -1252,14 +1335,13 @@ export const WaterfallCanvas = forwardRef<WaterfallCanvasHandle, WaterfallCanvas
           }
         }
 
-        // 9. Empty / Connecting status overlay when no frames received yet
-        if (!s.hasData) {
+        // 9. Connecting / Error status overlay when no frames received yet
+        // (When disconnected, SpectrumAnalyzer renders the sleek 1-click Standby Mission Cards overlay)
+        if (!s.hasData && p.streamState !== 'disconnected') {
           const msg =
             p.streamState === 'connecting'
               ? 'NEGOTIATING LIVE RF STREAM HANDSHAKE...'
-              : p.streamState === 'error'
-                ? 'RF STREAM CONNECTION FAILED — SELECT ANOTHER NODE OR RETRY'
-                : 'AWAITING RF STREAM — CLICK "AUTO-CONNECT BEST SDR" OR TUNE ANY NODE';
+              : 'RF STREAM CONNECTION FAILED — SELECT ANOTHER NODE OR RETRY';
 
           ctx.fillStyle = hexToRgba(t.isLight ? t.paperAlt : t.headerBg, 0.78);
           ctx.fillRect(plotLeft, wfTop, plotW, wfH);
@@ -1267,12 +1349,7 @@ export const WaterfallCanvas = forwardRef<WaterfallCanvasHandle, WaterfallCanvas
           ctx.font = '11px "JetBrains Mono", ui-monospace, monospace';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillStyle =
-            p.streamState === 'error'
-              ? t.crimson
-              : p.streamState === 'connecting'
-                ? t.gold
-                : t.muted;
+          ctx.fillStyle = p.streamState === 'error' ? t.crimson : t.gold;
           ctx.fillText(msg, plotLeft + plotW / 2, wfTop + wfH / 2);
         }
 

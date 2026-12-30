@@ -4,15 +4,21 @@ import {
   BookmarkPlus,
   Camera,
   Check,
+  ChevronDown,
   ChevronsUpDown,
   Circle,
   Copy,
+  Crosshair,
   Download,
+  Globe,
   Image as ImageIcon,
   Languages,
+  ListFilter,
   Minimize2,
   Radio,
   RotateCcw,
+  Satellite,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -28,6 +34,7 @@ import {
 } from 'lucide-react';
 import { getRfStreamWsUrl } from '../../api/client';
 import {
+  isLongLivedOpenSdr,
   rankStreamableCandidates,
   useIntelStore,
 } from '../../store/useIntelStore';
@@ -36,6 +43,8 @@ import {
   formatFrequency,
   parseFrequencyInput,
   type DemodMode,
+  type EibiEntry,
+  type Passband,
   type SdrReceiver,
   type StreamReceiverInfo,
   type StreamState,
@@ -54,24 +63,236 @@ import {
 import { PassbandDragBar } from './PassbandDragBar';
 
 interface QuickPreset {
+  id: string;
   label: string;
   freqHz: number;
   mode: DemodMode;
+  passband: Passband;
   desc: string;
+  badge?: string;
 }
 
-const QUICK_PRESETS: readonly QuickPreset[] = [
-  { label: 'WWV 10000', freqHz: 10_000_000, mode: 'am', desc: 'NIST Time & Frequency Standard (10 MHz AM)' },
-  { label: 'CHU 7850', freqHz: 7_850_000, mode: 'usb', desc: 'NRC Canada Time Signal (7850 kHz USB)' },
-  { label: 'UVB-76 4625', freqHz: 4_625_000, mode: 'usb', desc: 'The Buzzer / MDZhB Russian Military Marker (4625 kHz)' },
-  { label: '40m SSB 7150', freqHz: 7_150_000, mode: 'lsb', desc: '40-meter Amateur Voice Band (7150 kHz LSB)' },
-  { label: '20m FT8 14074', freqHz: 14_074_000, mode: 'usb', desc: '20-meter Amateur FT8 Digital (14074 kHz USB)' },
-  { label: 'Shannon VOLMET 5505', freqHz: 5_505_000, mode: 'usb', desc: 'North Atlantic Aviation Weather Broadcast (5505 kHz USB)' },
-  { label: 'VLF Navy 24k', freqHz: 24_000, mode: 'cw', desc: 'NAA Cutler Maine Submarine VLF MSK (24.0 kHz)' },
-  { label: 'Jupiter 20.1M', freqHz: 20_100_000, mode: 'am', desc: 'Radio JOVE Jupiter Decametric Emissions (20.1 MHz Io-A/B/C)' },
-  { label: 'Jupiter 40M', freqHz: 40_000_000, mode: 'am', desc: 'Jupiter Upper Decametric Cyclotron Cutoff (40.0 MHz — Web-888 / Wideband)' },
-  { label: '6m 50.1M', freqHz: 50_110_000, mode: 'usb', desc: '6-Meter VHF-Low Amateur DX / Sporadic-E Calling (50.110 MHz USB)' },
+interface PresetCategory {
+  id: string;
+  title: string;
+  items: readonly QuickPreset[];
+}
+
+const PRESET_CATEGORIES: readonly PresetCategory[] = [
+  {
+    id: 'military',
+    title: 'Military',
+    items: [
+      {
+        id: 'trenton-mil',
+        label: 'Trenton Mil',
+        freqHz: 6_754_000,
+        mode: 'usb',
+        passband: { low: 200, high: 2900 },
+        desc: 'Canadian Forces Military Volmet / Weather',
+      },
+      {
+        id: 'raf-volmet',
+        label: 'RAF Volmet',
+        freqHz: 5_450_000,
+        mode: 'usb',
+        passband: { low: 200, high: 2900 },
+        desc: 'Royal Air Force UK Military Aviation Weather',
+      },
+      {
+        id: 'hfgcs-8992',
+        label: 'USAF HFGCS 8992',
+        freqHz: 8_992_000,
+        mode: 'usb',
+        passband: { low: 200, high: 2900 },
+        desc: 'USAF High Frequency Global Comms (Primary)',
+      },
+      {
+        id: 'hfgcs-11175',
+        label: 'USAF HFGCS 11175',
+        freqHz: 11_175_000,
+        mode: 'usb',
+        passband: { low: 200, high: 2900 },
+        desc: 'USAF High Frequency Global Comms (Daytime)',
+      },
+      {
+        id: 'uvb-76',
+        label: 'UVB-76 Buzzer',
+        freqHz: 4_625_000,
+        mode: 'usb',
+        passband: { low: 200, high: 2900 },
+        desc: 'Russian Western Military Marker (MDZhB)',
+      },
+      {
+        id: 'israeli-navy',
+        label: 'Israeli Navy 4331',
+        freqHz: 4_331_000,
+        mode: 'cw',
+        passband: { low: 300, high: 800 },
+        desc: '4XZ Haifa Naval CW Morse Marker',
+      },
+    ],
+  },
+  {
+    id: 'news-time',
+    title: 'News & Time',
+    items: [
+      {
+        id: 'wwv-10000',
+        label: 'WWV 10000',
+        freqHz: 10_000_000,
+        mode: 'am',
+        passband: { low: -4500, high: 4500 },
+        desc: 'NIST Atomic Time & Frequency Standard',
+      },
+      {
+        id: 'chu-7850',
+        label: 'CHU 7850',
+        freqHz: 7_850_000,
+        mode: 'am',
+        passband: { low: -3500, high: 3500 },
+        desc: 'NRC Canada Time Signal & Bilingual Voice',
+      },
+      {
+        id: 'cnr1-9630',
+        label: 'CNR 1 9630',
+        freqHz: 9_630_000,
+        mode: 'am',
+        passband: { low: -4500, high: 4500 },
+        desc: 'China National Radio 1 Shortwave Broadcast',
+      },
+      {
+        id: 'wrmi-9455',
+        label: 'WRMI 9455',
+        freqHz: 9_455_000,
+        mode: 'am',
+        passband: { low: -4500, high: 4500 },
+        desc: 'WRMI Radio Miami International Shortwave',
+      },
+    ],
+  },
+  {
+    id: 'space-wideband',
+    title: 'Space & Wideband',
+    items: [
+      {
+        id: 'jupiter-20m',
+        label: 'Jupiter 20.1M',
+        freqHz: 20_100_000,
+        mode: 'am',
+        passband: { low: -4500, high: 4500 },
+        desc: 'Radio JOVE Jupiter Decametric Storms (Io-A/B/C)',
+      },
+      {
+        id: 'jupiter-40m',
+        label: 'Jupiter 40M',
+        freqHz: 40_000_000,
+        mode: 'am',
+        passband: { low: -4500, high: 4500 },
+        desc: 'Jupiter Cyclotron Cutoff (0–61 MHz Web-888)',
+        badge: 'Web-888',
+      },
+      {
+        id: '6m-50m',
+        label: '6m 50.1M',
+        freqHz: 50_110_000,
+        mode: 'usb',
+        passband: { low: 200, high: 2900 },
+        desc: '6-Meter VHF-Low Amateur DX / Sporadic-E',
+        badge: 'Web-888',
+      },
+      {
+        id: 'iss-145m',
+        label: 'ISS 145.8M FM',
+        freqHz: 145_800_000,
+        mode: 'nbfm',
+        passband: { low: -6000, high: 6000 },
+        desc: 'ISS Crew Voice & SSTV VHF Downlink',
+        badge: 'VHF',
+      },
+    ],
+  },
+  {
+    id: 'digital-weather',
+    title: 'Digital & Weather',
+    items: [
+      {
+        id: 'ft8-14074',
+        label: '20m FT8 14074',
+        freqHz: 14_074_000,
+        mode: 'usb',
+        passband: { low: 200, high: 3000 },
+        desc: '20-Meter Weak-Signal FT8 Digital Sub-Band',
+      },
+      {
+        id: '40m-ssb-7150',
+        label: '40m SSB 7150',
+        freqHz: 7_150_000,
+        mode: 'lsb',
+        passband: { low: -2700, high: -300 },
+        desc: '40-Meter Amateur Regional Voice Band',
+      },
+      {
+        id: 'tokyo-wefax',
+        label: 'Tokyo WEFAX 7795',
+        freqHz: 7_795_000,
+        mode: 'usb',
+        passband: { low: 1200, high: 2600 },
+        desc: 'JMH Tokyo Maritime Weather Fax Charts',
+      },
+      {
+        id: 'navtex-518',
+        label: 'NAVTEX 518',
+        freqHz: 518_000,
+        mode: 'usb',
+        passband: { low: 200, high: 2600 },
+        desc: 'International Maritime Safety SITOR-B',
+      },
+    ],
+  },
 ];
+
+function isUtilityEibiEntry(entry: EibiEntry): boolean {
+  const label = `${entry.station} ${entry.remarks ?? ''} ${entry.language ?? ''}`.toLowerCase();
+  return (
+    label.includes('volmet') ||
+    label.includes('hfdl') ||
+    label.includes('meteo') ||
+    label.includes('stanag') ||
+    label.includes('utility') ||
+    label.includes('buzzer') ||
+    label.includes('ale') ||
+    label.includes('rtty') ||
+    label.includes('navtex') ||
+    label.includes('wefax') ||
+    label.includes('fax') ||
+    label.includes('beacon') ||
+    label.includes('-cw') ||
+    /\bcw\b/.test(label) ||
+    label.includes('morse') ||
+    label.includes('time signal')
+  );
+}
+
+function pickBestLiveBroadcast(entries: EibiEntry[]): EibiEntry | null {
+  const onAirSpeech = entries.filter(
+    (e) =>
+      e.on_air_now &&
+      e.freq_hz >= 5_800_000 &&
+      e.freq_hz <= 18_000_000 &&
+      !isUtilityEibiEntry(e) &&
+      Boolean(e.language && e.language.trim() && e.language.trim() !== '-'),
+  );
+  if (onAirSpeech.length === 0) return null;
+  // Prefer major high-power global broadcasters that decode clearly on 49m-19m bands
+  const preferredPattern = /(china|cnr|cri|bbc|voa|rfi|dw|nhk|wrmi|dabanga|radio exterior|radio france|al jazeera|voice of|deutschland|radioropa|rfa)/i;
+  const preferred = onAirSpeech.find((e) => preferredPattern.test(e.station));
+  if (preferred) return preferred;
+  const sweetSpot = onAirSpeech.find(
+    (e) => e.freq_hz >= 7_200_000 && e.freq_hz <= 15_800_000,
+  );
+  return sweetSpot ?? onAirSpeech[0];
+}
 
 const QUICK_SOURCE_LANGS: readonly { code: string; label: string }[] = [
   { code: 'auto', label: 'Auto' },
@@ -94,14 +315,12 @@ const QUICK_SOURCE_LANGS: readonly { code: string; label: string }[] = [
 const DEMOD_MODES: readonly DemodMode[] = ['am', 'usb', 'lsb', 'cw', 'nbfm', 'iq'];
 
 const STEP_BUTTONS: readonly { label: string; deltaHz: number }[] = [
-  { label: '-25k', deltaHz: -25_000 },
   { label: '-5k', deltaHz: -5_000 },
   { label: '-1k', deltaHz: -1_000 },
   { label: '-100', deltaHz: -100 },
   { label: '+100', deltaHz: 100 },
   { label: '+1k', deltaHz: 1_000 },
   { label: '+5k', deltaHz: 5_000 },
-  { label: '+25k', deltaHz: 25_000 },
 ];
 
 const BANDWIDTH_PRESETS_HZ = [400, 1200, 2400, 3000, 6000, 8000, 12000] as const;
@@ -216,12 +435,28 @@ export const SpectrumAnalyzer: React.FC = () => {
   const startSimulatedStream = useIntelStore((s) => s.startSimulatedStream);
   const disconnectStream = useIntelStore((s) => s.disconnectStream);
   const setTunedFreq = useIntelStore((s) => s.setTunedFreq);
+  const smartTuneOrAutoHop = useIntelStore((s) => s.smartTuneOrAutoHop);
+  const applyMapPreset = useIntelStore((s) => s.applyMapPreset);
+  const requestQuickDecode = useIntelStore((s) => s.requestQuickDecode);
+  const quickDecodeRequestedSeq = useIntelStore((s) => s.quickDecodeRequestedSeq);
+  const quickDecodeRequestedMode = useIntelStore((s) => s.quickDecodeRequestedMode);
+  const quickDecodeRequestedTranslate = useIntelStore((s) => s.quickDecodeRequestedTranslate);
   const setDemodMode = useIntelStore((s) => s.setDemodMode);
   const setPassband = useIntelStore((s) => s.setPassband);
   const setSmeterDbm = useIntelStore((s) => s.setSmeterDbm);
   const setStreamStatus = useIntelStore((s) => s.setStreamStatus);
   const refreshReceivers = useIntelStore((s) => s.refreshReceivers);
   const addBookmark = useIntelStore((s) => s.addBookmark);
+
+  // Clean popovers & Mission Card state
+  const [presetsOpen, setPresetsOpen] = useState<boolean>(false);
+  const [dspToolsOpen, setDspToolsOpen] = useState<boolean>(false);
+  const [widebandMissionFreqHz, setWidebandMissionFreqHz] = useState<number>(20_100_000);
+  const presetsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const presetsPopRef = useRef<HTMLDivElement | null>(null);
+  const dspBtnRef = useRef<HTMLButtonElement | null>(null);
+  const dspPopRef = useRef<HTMLDivElement | null>(null);
+  const pendingStrongestPeakFramesRef = useRef<number>(0);
 
   // Local RF instrumentation display & DSP controls
   const [zoom, setZoom] = useState<number>(2);
@@ -331,6 +566,7 @@ export const SpectrumAnalyzer: React.FC = () => {
   const fpsCounterRef = useRef<{ count: number; lastTs: number }>({ count: 0, lastTs: performance.now() });
   const failedReceiverIdsRef = useRef<Set<string>>(new Set());
   const failedReceiverUrlsRef = useRef<Set<string>>(new Set());
+  const staleBandByIdRef = useRef<Map<string, { minHz: number; maxHz: number }>>(new Map());
   const autoHopEnabledRef = useRef<boolean>(autoHopEnabled);
   autoHopEnabledRef.current = autoHopEnabled;
   const autoHopCountRef = useRef<number>(0);
@@ -643,6 +879,83 @@ export const SpectrumAnalyzer: React.FC = () => {
           }
           if (msg.type === 'status') {
             if (msg.state === 'connected') {
+              const cur = latestRef.current;
+              const liveInfo = (msg.receiver_info ?? null) as
+                | (StreamReceiverInfo & {
+                    freq_min_hz?: number;
+                    freq_max_hz?: number;
+                    freq_offset_hz?: number;
+                  })
+                | null;
+              const liveMinHz =
+                liveInfo?.freq_min_hz ??
+                (liveInfo?.freq_offset_hz != null
+                  ? liveInfo.freq_offset_hz
+                  : rx?.freq_min_hz ?? 0);
+              const liveMaxHz =
+                liveInfo?.freq_max_hz ??
+                (liveInfo?.bandwidth_hz != null && liveInfo.bandwidth_hz > 0
+                  ? (liveInfo.freq_offset_hz ?? 0) + liveInfo.bandwidth_hz
+                  : rx?.freq_max_hz ?? 30_000_000);
+              const targetFreq = cur.tunedFreqHz;
+              const liveOutOfBand =
+                drv === 'kiwi' &&
+                !msg.is_simulated &&
+                liveInfo !== null &&
+                (targetFreq < liveMinHz || targetFreq > liveMaxHz);
+
+              if (liveOutOfBand && rx) {
+                staleBandByIdRef.current.set(rx.id, {
+                  minHz: liveMinHz,
+                  maxHz: liveMaxHz,
+                });
+              }
+
+              const stBeforeClear = useIntelStore.getState();
+              const wasAutoSwitch =
+                stBeforeClear.autoConnectProgress !== null ||
+                stBeforeClear.autoConnectQueue.length > 0;
+
+              // Reject stale-directory SDRs whose live handshake band does not cover tunedFreqHz
+              if (liveOutOfBand && stBeforeClear.autoConnectQueue.length > 0) {
+                gotTerminalStatus = true;
+                clearWatchdog();
+                clearStableTimer();
+                cancelPendingTune();
+                streamStateRef.current = 'connecting';
+                ws.onopen = null;
+                ws.onmessage = null;
+                ws.onerror = null;
+                ws.onclose = null;
+                if (ws.readyState === WebSocket.OPEN) {
+                  try {
+                    ws.send(JSON.stringify({ type: 'disconnect' }));
+                  } catch {
+                    // ignore
+                  }
+                }
+                try {
+                  ws.close();
+                } catch {
+                  // ignore
+                }
+                if (wsRef.current === ws) {
+                  wsRef.current = null;
+                }
+                audioRef.current?.reset();
+                const bandStr = `${formatFrequency(liveMinHz, 0)}–${formatFrequency(liveMaxHz, 0)}`;
+                const advanced = advanceAutoConnect(
+                  `Live band ${bandStr} excludes ${formatFrequency(targetFreq, 2)}`,
+                );
+                if (advanced) {
+                  flashNoticeRef.current(
+                    `Skipped ${rx?.name ?? 'SDR'} (live band ${bandStr}) — switching to next wideband SDR…`,
+                    5500,
+                  );
+                  return;
+                }
+              }
+
               connected = true;
               clearWatchdog();
               clearAutoConnect();
@@ -658,8 +971,16 @@ export const SpectrumAnalyzer: React.FC = () => {
                 isSimulated: Boolean(msg.is_simulated),
                 receiverInfo: msg.receiver_info ?? null,
               });
+              if (liveOutOfBand) {
+                // Never leave a contradictory "Auto-switched to ..." toast beside Out of RX range
+                setAutoConnectNotice(null);
+              } else if (wasAutoSwitch && rx && !msg.is_simulated) {
+                flashNoticeRef.current(
+                  `Connected ${rx.name} (${formatFrequency(liveMinHz, 0)}–${formatFrequency(liveMaxHz, 0)}) at ${formatFrequency(targetFreq, 2)}`,
+                  5500,
+                );
+              }
               // Push initial AGC & waterfall zoom centering once handshake succeeds
-              const cur = latestRef.current;
               sendWsJson({
                 type: 'agc',
                 enabled: cur.agcEnabled,
@@ -758,6 +1079,27 @@ export const SpectrumAnalyzer: React.FC = () => {
             zoom: wfZoom,
             wfCal,
           });
+
+          // Auto-Tune Nearest Live Radio Mission: once 3 frames settle, snap to strongest live RF peak
+          if (pendingStrongestPeakFramesRef.current > 0) {
+            pendingStrongestPeakFramesRef.current -= 1;
+            if (pendingStrongestPeakFramesRef.current === 0) {
+              const peak = waterfallRef.current?.findStrongestPeakInView();
+              if (peak) {
+                const mode: DemodMode =
+                  peak.freqHz >= 30_000_000
+                    ? 'nbfm'
+                    : peak.freqHz >= 3_500_000 && peak.freqHz <= 7_300_000
+                      ? 'lsb'
+                      : 'am';
+                setTunedFreq(peak.freqHz);
+                setDemodMode(mode);
+                setAutoConnectNotice(
+                  `Locked strongest live peak: ${formatFrequency(peak.freqHz, 2)} (${peak.dbm.toFixed(0)} dBm)`,
+                );
+              }
+            }
+          }
 
           // Update FPS & span telemetry every 600 ms
           const now = performance.now();
@@ -1420,9 +1762,20 @@ export const SpectrumAnalyzer: React.FC = () => {
     const st = useIntelStore.getState();
     const currentFreq = st.tunedFreqHz;
     const anchor = st.targetPin ?? st.mapCenter;
-    const isNotFailed = (rx: SdrReceiver) =>
-      !failedReceiverIdsRef.current.has(rx.id) &&
-      (!rx.url || !failedReceiverUrlsRef.current.has(rx.url.trim().toLowerCase()));
+    const isNotFailed = (rx: SdrReceiver) => {
+      if (failedReceiverIdsRef.current.has(rx.id)) return false;
+      if (rx.url && failedReceiverUrlsRef.current.has(rx.url.trim().toLowerCase())) {
+        return false;
+      }
+      const verifiedBand = staleBandByIdRef.current.get(rx.id);
+      if (
+        verifiedBand &&
+        (currentFreq < verifiedBand.minHz || currentFreq > verifiedBand.maxHz)
+      ) {
+        return false;
+      }
+      return true;
+    };
     const freshPool = pool.filter(isNotFailed);
     const freshMatches = matchedReceivers.filter((m) => isNotFailed(m.receiver));
 
@@ -1493,29 +1846,391 @@ export const SpectrumAnalyzer: React.FC = () => {
     startAutoConnect(fallbackCandidates, 10_000_000, 'am');
   }, [matchedReceivers, refreshReceivers, setStreamStatus, startAutoConnect]);
 
-  const handleStartSynth = () => {
+  const noticeTimerRef = useRef<number | null>(null);
+  const flashNotice = useCallback((msg: string, ms = 6500) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setAutoConnectNotice(msg);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setAutoConnectNotice(null);
+      noticeTimerRef.current = null;
+    }, ms);
+  }, []);
+  const flashNoticeRef = useRef(flashNotice);
+  flashNoticeRef.current = flashNotice;
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Honor store-level requestQuickDecode(...) from Mission Cards or external callers
+  useEffect(() => {
+    if (quickDecodeRequestedSeq === 0) return;
+    setQuickDecodeOpen(true);
+    if (
+      quickDecodeRequestedMode &&
+      QUICK_DECODE_MODES.some((m) => m.id === quickDecodeRequestedMode)
+    ) {
+      setQuickDecodeMode(quickDecodeRequestedMode as QuickDecodeMode);
+    }
+    if (quickDecodeRequestedTranslate !== null) {
+      setQuickDecodeTranslate(quickDecodeRequestedTranslate);
+    }
+  }, [
+    quickDecodeRequestedSeq,
+    quickDecodeRequestedMode,
+    quickDecodeRequestedTranslate,
+  ]);
+
+  // Dismiss Presets / DSP popovers when clicking outside
+  useEffect(() => {
+    if (!presetsOpen && !dspToolsOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        presetsOpen &&
+        !presetsPopRef.current?.contains(target) &&
+        !presetsBtnRef.current?.contains(target)
+      ) {
+        setPresetsOpen(false);
+      }
+      if (
+        dspToolsOpen &&
+        !dspPopRef.current?.contains(target) &&
+        !dspBtnRef.current?.contains(target)
+      ) {
+        setDspToolsOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, [presetsOpen, dspToolsOpen]);
+
+  const handleStartSynth = useCallback(() => {
     cancelPendingTune();
+    pendingStrongestPeakFramesRef.current = 0;
     autoHopCountRef.current = 0;
     clearAutoConnect();
     setAutoConnecting(false);
+    setDspToolsOpen(false);
     audioRef.current?.ensureStarted();
-    startSimulatedStream(tunedFreqHz, demodMode);
-  };
+    startSimulatedStream(latestRef.current.tunedFreqHz, latestRef.current.demodMode);
+  }, [cancelPendingTune, clearAutoConnect, startSimulatedStream]);
 
-  const handleDisconnect = () => {
+  const handleDisconnect = useCallback(() => {
     cancelPendingTune();
+    pendingStrongestPeakFramesRef.current = 0;
     autoHopCountRef.current = 0;
     streamStateRef.current = 'disconnected';
     clearAutoConnect();
     setAutoConnecting(false);
     disconnectStream();
-  };
+  }, [cancelPendingTune, clearAutoConnect, disconnectStream]);
 
-  const handlePresetClick = (preset: QuickPreset) => {
+  const handlePresetClick = useCallback(
+    (preset: QuickPreset) => {
+      audioRef.current?.ensureStarted();
+      setPresetsOpen(false);
+      const res = smartTuneOrAutoHop(preset.freqHz, preset.mode, undefined, {
+        passband: preset.passband,
+        reason: preset.label,
+      });
+      if (res.switched) {
+        flashNotice(
+          `Switching SDR for ${preset.label} (${formatFrequency(preset.freqHz, 2)})…`,
+          7000,
+        );
+      } else if (res.noCoverage) {
+        flashNotice(
+          `No live public SDR covers ${formatFrequency(preset.freqHz, 2)} — click Synth Test to preview`,
+          7000,
+        );
+      }
+    },
+    [smartTuneOrAutoHop, flashNotice],
+  );
+
+  const handlePeakSnap = useCallback(() => {
     audioRef.current?.ensureStarted();
-    setTunedFreq(preset.freqHz);
-    setDemodMode(preset.mode);
-  };
+    const curFreq = latestRef.current.tunedFreqHz;
+    const peak = waterfallRef.current?.findPeakNear(curFreq, 4000);
+    if (!peak) {
+      flashNotice('Peak Snap needs live waterfall bins — connect an SDR first', 3500);
+      return;
+    }
+    handleCanvasTune(peak.freqHz, true);
+    flashNotice(
+      `Peak Snap (AFC) → ${formatFrequency(peak.freqHz, 2)} (${peak.dbm.toFixed(1)} dBm)`,
+      3500,
+    );
+  }, [handleCanvasTune, flashNotice]);
+
+  // Helper to ensure receivers catalog is populated before launching a Mission Card
+  const ensureReceiversPool = useCallback(async () => {
+    let pool = useIntelStore.getState().receivers;
+    if (pool.length === 0) {
+      await refreshReceivers(false);
+      pool = useIntelStore.getState().receivers;
+    }
+    return pool;
+  }, [refreshReceivers]);
+
+  // Mission Card 1: Auto-Tune Nearest Live Radio -> nearest drop-free SDR + auto-lock strongest peak
+  const handleMissionNearest = useCallback(async () => {
+    audioRef.current?.ensureStarted();
+    autoHopCountRef.current = 0;
+    setAutoConnecting(true);
+    const pool = await ensureReceiversPool();
+    const st = useIntelStore.getState();
+    const anchor = st.targetPin ?? st.mapCenter;
+    const startFreq =
+      st.tunedFreqHz >= 100_000 && st.tunedFreqHz <= 30_000_000
+        ? st.tunedFreqHz
+        : 10_000_000;
+    const candidates = rankStreamableCandidates(
+      pool,
+      st.matchedReceivers,
+      startFreq,
+      8,
+      anchor,
+    );
+    if (candidates.length === 0) {
+      setAutoConnecting(false);
+      flashNotice('No online streamable SDRs available — try Synth Test');
+      return;
+    }
+    pendingStrongestPeakFramesRef.current = 3;
+    setZoom(0);
+    startAutoConnect(candidates, startFreq, 'am');
+  }, [ensureReceiversPool, startAutoConnect, flashNotice]);
+
+  // Mission Card 2: Military Air & HFGCS Watch -> Military Ops map + regional mil USB + LIVE DECODE
+  const handleMissionMilitary = useCallback(async () => {
+    audioRef.current?.ensureStarted();
+    autoHopCountRef.current = 0;
+    pendingStrongestPeakFramesRef.current = 0;
+    applyMapPreset('military');
+    setAutoConnecting(true);
+
+    const pool = await ensureReceiversPool();
+    const st = useIntelStore.getState();
+    const anchor = st.targetPin ?? st.mapCenter;
+    let milFreq = 8_992_000;
+    let milLabel = 'USAF HFGCS 8,992 kHz USB';
+    if (anchor.lon < -40) {
+      milFreq = 6_754_000;
+      milLabel = 'Trenton Military 6,754 kHz USB';
+    } else if (anchor.lon >= -15 && anchor.lon <= 35 && anchor.lat >= 35) {
+      milFreq = 5_450_000;
+      milLabel = 'RAF Volmet 5,450 kHz USB';
+    }
+
+    const candidates = rankStreamableCandidates(
+      pool,
+      st.matchedReceivers,
+      milFreq,
+      8,
+      anchor,
+    );
+    requestQuickDecode('auto', { autoTranslate: true });
+    if (candidates.length === 0) {
+      setAutoConnecting(false);
+      setTunedFreq(milFreq);
+      setDemodMode('usb');
+      flashNotice('No online streamable SDRs found for Military HF — try Synth Test');
+      return;
+    }
+    flashNotice(`Launching ${milLabel} + Military Ops Map + Live Decode`, 5500);
+    startAutoConnect(candidates, milFreq, 'usb');
+  }, [
+    applyMapPreset,
+    ensureReceiversPool,
+    requestQuickDecode,
+    startAutoConnect,
+    setTunedFreq,
+    setDemodMode,
+    flashNotice,
+  ]);
+
+  // Best currently ON AIR shortwave broadcast (memoized for Mission Card #3 subtitle & action)
+  const bestLiveBroadcast = useMemo(
+    () => pickBestLiveBroadcast(eibiEntries),
+    [eibiEntries],
+  );
+
+  // Mission Card 3: Live World Shortwave -> English -> strong live ON AIR EiBi broadcast + LIVE DECODE (AUTO + EN)
+  const handleMissionShortwave = useCallback(async () => {
+    audioRef.current?.ensureStarted();
+    autoHopCountRef.current = 0;
+    pendingStrongestPeakFramesRef.current = 0;
+    setAutoConnecting(true);
+
+    const pool = await ensureReceiversPool();
+    const st = useIntelStore.getState();
+    const anchor = st.targetPin ?? st.mapCenter;
+    const pick = pickBestLiveBroadcast(st.eibiEntries);
+    const freqHz = pick?.freq_hz ?? 9_630_000;
+    const stationLabel = pick
+      ? `${pick.station} (${(pick.freq_hz / 1000).toFixed(0)} kHz${pick.language ? ` · ${pick.language}` : ''})`
+      : 'CNR 1 Shortwave (9,630 kHz)';
+
+    const candidates = rankStreamableCandidates(
+      pool,
+      st.matchedReceivers,
+      freqHz,
+      8,
+      anchor,
+    );
+    requestQuickDecode('auto', { autoTranslate: true });
+    if (candidates.length === 0) {
+      setAutoConnecting(false);
+      setTunedFreq(freqHz);
+      setDemodMode('am');
+      flashNotice('No online streamable SDRs found — try Synth Test');
+      return;
+    }
+    flashNotice(`Tuning ${stationLabel} → Live English Captions`, 6000);
+    startAutoConnect(candidates, freqHz, 'am');
+  }, [
+    ensureReceiversPool,
+    requestQuickDecode,
+    startAutoConnect,
+    setTunedFreq,
+    setDemodMode,
+    flashNotice,
+  ]);
+
+  // Mission Card 4: Jupiter & 40-60 MHz Wideband -> nearest 0-61 MHz Web-888 at 20.1M or 40.0M
+  const handleMissionWideband = useCallback(
+    async (overrideFreqHz?: number) => {
+      audioRef.current?.ensureStarted();
+      autoHopCountRef.current = 0;
+      pendingStrongestPeakFramesRef.current = 0;
+      setAutoConnecting(true);
+
+      const targetFreq = overrideFreqHz ?? widebandMissionFreqHz;
+      const pool = await ensureReceiversPool();
+      const st = useIntelStore.getState();
+      const anchor = st.targetPin ?? st.mapCenter;
+
+      // Always prefer a true wideband 0-61 MHz Web-888 (skipping any stale-directory nodes proven <40 MHz)
+      const widebandPool = pool.filter((rx) => {
+        if (rx.freq_max_hz < 40_000_000) return false;
+        if (!rx.streamable && !isLongLivedOpenSdr(rx)) return false;
+        const verifiedBand = staleBandByIdRef.current.get(rx.id);
+        if (verifiedBand && verifiedBand.maxHz < Math.max(40_000_000, targetFreq)) {
+          return false;
+        }
+        return true;
+      });
+      let candidates = rankStreamableCandidates(
+        widebandPool,
+        st.matchedReceivers,
+        Math.max(40_000_000, targetFreq),
+        8,
+        anchor,
+      );
+      if (candidates.length === 0) {
+        candidates = rankStreamableCandidates(
+          pool,
+          st.matchedReceivers,
+          targetFreq,
+          8,
+          anchor,
+        );
+      }
+      if (candidates.length === 0) {
+        setAutoConnecting(false);
+        setTunedFreq(targetFreq);
+        setDemodMode('am');
+        flashNotice(
+          `No live 0–61 MHz Web-888 currently online — click Synth Test for ${formatFrequency(targetFreq, 1)}`,
+          6500,
+        );
+        return;
+      }
+      flashNotice(
+        `Connecting wideband ${candidates[0].name} at ${formatFrequency(targetFreq, 2)}`,
+        5500,
+      );
+      startAutoConnect(candidates, targetFreq, 'am');
+    },
+    [
+      widebandMissionFreqHz,
+      ensureReceiversPool,
+      startAutoConnect,
+      setTunedFreq,
+      setDemodMode,
+      flashNotice,
+    ],
+  );
+
+  // Global RF Keyboard Shortcuts (strictly ignored inside inputs, textareas, selects, contentEditable)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase() ?? '';
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (presetsOpen || dspToolsOpen || bookmarkOpen) {
+          setPresetsOpen(false);
+          setDspToolsOpen(false);
+          setBookmarkOpen(false);
+        }
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if (lower === 'm') {
+        e.preventDefault();
+        audioRef.current?.ensureStarted();
+        setMuted((v) => !v);
+      } else if (e.key === '[' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const step = e.shiftKey ? -5_000 : -1_000;
+        handleCanvasTune(latestRef.current.tunedFreqHz + step, true);
+      } else if (e.key === ']' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const step = e.shiftKey ? 5_000 : 1_000;
+        handleCanvasTune(latestRef.current.tunedFreqHz + step, true);
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        handleZoomDelta(1);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        handleZoomDelta(-1);
+      } else if (lower === 's') {
+        e.preventDefault();
+        const snapped = Math.max(
+          5000,
+          Math.round(latestRef.current.tunedFreqHz / 5000) * 5000,
+        );
+        handleCanvasTune(snapped, true);
+      } else if (lower === 'l') {
+        e.preventDefault();
+        audioRef.current?.ensureStarted();
+        setQuickDecodeOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [presetsOpen, dspToolsOpen, bookmarkOpen, handleCanvasTune, handleZoomDelta]);
 
   const handleAutoLevel = () => {
     const level = waterfallRef.current?.autoLevel();
@@ -1636,14 +2351,51 @@ export const SpectrumAnalyzer: React.FC = () => {
     return list;
   }, [eibiEntries, repeaters, bookmarks]);
 
-  // Direct VFO input submit
-  const commitFreqEdit = () => {
-    const parsed = parseFrequencyInput(freqDraft);
-    if (parsed !== null) {
-      setTunedFreq(parsed);
+  // Live Station Identity Pill: closest ON AIR EiBi broadcast within ±2.5 kHz
+  const activeEibiMatch = useMemo<EibiEntry | null>(() => {
+    if (tunedFreqHz > 35_000_000) return null;
+    let best: EibiEntry | null = null;
+    let bestDiff = 2501;
+    for (const entry of eibiEntries) {
+      if (!entry.on_air_now) continue;
+      const diff = Math.abs(entry.freq_hz - tunedFreqHz);
+      if (diff <= 2500 && diff < bestDiff) {
+        bestDiff = diff;
+        best = entry;
+      }
     }
-    setEditingFreq(false);
-  };
+    return best;
+  }, [eibiEntries, tunedFreqHz]);
+
+  // Does ANY online streamable public SDR cover the currently tuned frequency?
+  const hasPublicSdrCoverage = useMemo(() => {
+    if (receivers.length === 0) return true;
+    return receivers.some(
+      (rx) =>
+        rx.online &&
+        !rx.offline &&
+        (rx.streamable || rx.type === 'kiwisdr' || rx.type === 'web888') &&
+        rx.freq_min_hz <= tunedFreqHz &&
+        tunedFreqHz <= rx.freq_max_hz,
+    );
+  }, [receivers, tunedFreqHz]);
+
+  const showHfFmTrapHint = demodMode === 'nbfm' && tunedFreqHz < 28_000_000;
+  const showBroadcastAmHint =
+    !showHfFmTrapHint &&
+    activeEibiMatch !== null &&
+    !isUtilityEibiEntry(activeEibiMatch) &&
+    demodMode !== 'am';
+  const showNoCoverageHint = !isSimulated && !hasPublicSdrCoverage;
+
+  // Regional Military Watch freq label for Mission Card #2 subtitle
+  const milAnchor = targetPin ?? mapCenter;
+  const milMissionLabel =
+    milAnchor.lon < -40
+      ? '6,754 kHz USB · Trenton Mil'
+      : milAnchor.lon >= -15 && milAnchor.lon <= 35 && milAnchor.lat >= 35
+        ? '5,450 kHz USB · RAF Volmet'
+        : '8,992 kHz USB · USAF HFGCS';
 
   const rxInfoExtended = streamReceiverInfo as
     | (StreamReceiverInfo & {
@@ -1668,18 +2420,45 @@ export const SpectrumAnalyzer: React.FC = () => {
     activeStreamReceiver !== null &&
     (tunedFreqHz < effectiveRxMinHz || tunedFreqHz > effectiveRxMaxHz);
 
+  const hasFloatingHud =
+    Boolean(activeEibiMatch) ||
+    showHfFmTrapHint ||
+    showBroadcastAmHint ||
+    showNoCoverageHint ||
+    outOfReceiverRange ||
+    Boolean(autoConnectNotice);
+
+  // Direct VFO input submit
+  const commitFreqEdit = () => {
+    const parsed = parseFrequencyInput(freqDraft);
+    if (parsed !== null) {
+      const res = smartTuneOrAutoHop(parsed);
+      if (res.switched) {
+        flashNotice(`Switching SDR for ${formatFrequency(parsed, 2)}…`, 6500);
+      } else if (res.noCoverage) {
+        flashNotice(
+          `No live public SDR covers ${formatFrequency(parsed, 2)} — click Synth Test`,
+          6500,
+        );
+      }
+    }
+    setEditingFreq(false);
+  };
+
   const vfo = formatVfoPrimary(tunedFreqHz);
   const sMeter = formatSUnits(smeterDbm);
   const currentBwHz = Math.abs(passband.high - passband.low);
 
   return (
     <div className="relative flex flex-col h-full w-full min-h-0 bg-desk text-ink select-none overflow-hidden">
-      {/* Row 1: Source Status Banner + Auto-Connect + Quick-Tune Presets */}
+      {/* ===================================================================
+          ROW 1: PRIMARY MISSION BAR (Status + Auto-Connect + Presets + Live Decode + DSP & Tools)
+         =================================================================== */}
       <div className="flex items-center justify-between gap-1.5 px-2 py-1 border-b border-rule bg-paper overflow-x-auto shrink-0">
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Source Status Banner — Strictly Honest Live vs Simulated vs Error */}
+        {/* Left: Honest Live/Sim/Error Status Badge + Primary Auto-Connect CTA + Stop */}
+        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
           {streamState === 'connected' && !isSimulated && (
-            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-forest bg-forest-bg text-forest text-[11px] font-mono-num font-semibold max-w-[340px]">
+            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-forest bg-forest-bg text-forest text-[11px] font-mono-num font-semibold max-w-[230px] xl:max-w-[300px]">
               <span className="w-2 h-2 rounded-full bg-forest animate-pulse shrink-0" />
               <span className="truncate">
                 LIVE RF · {activeStreamReceiver?.name ?? 'KiwiSDR'}
@@ -1693,35 +2472,37 @@ export const SpectrumAnalyzer: React.FC = () => {
           )}
 
           {isSimulated && (streamState === 'connected' || streamState === 'connecting') && (
-            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-gold bg-paper-alt text-gold text-[11px] font-mono-num font-bold tracking-tight">
+            <div
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-gold bg-paper-alt text-gold text-[11px] font-mono-num font-bold tracking-tight"
+              title="SIMULATED TEST SIGNAL (OFFLINE/FULL-SPECTRUM SYNTH)"
+            >
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>SIMULATED TEST SIGNAL (OFFLINE/FULL-SPECTRUM SYNTH)</span>
+              <span className="hidden xl:inline">
+                SIMULATED TEST SIGNAL (OFFLINE/FULL-SPECTRUM SYNTH)
+              </span>
+              <span className="xl:hidden">SIMULATED SYNTH</span>
             </div>
           )}
 
           {streamState === 'connecting' && !isSimulated && (
             <div
               data-testid="autoconnect-progress"
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-brass bg-paper-alt text-gold text-[11px] font-mono-num"
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-brass bg-paper-alt text-gold text-[11px] font-mono-num max-w-[260px] xl:max-w-[340px]"
             >
               <span className="w-2 h-2 rounded-full bg-gold animate-ping shrink-0" />
-              <span className="truncate max-w-[340px]">
+              <span className="truncate">
                 {autoConnectProgress
-                  ? `Auto-Connect ${autoConnectProgress.attempt}/${autoConnectProgress.total} · Trying ${autoConnectProgress.currentName}${
-                      autoConnectProgress.skipped.length > 0
-                        ? ` (skipped ${autoConnectProgress.skipped.length} busy/offline)`
-                        : ''
-                    }`
+                  ? `Auto-Connect ${autoConnectProgress.attempt}/${autoConnectProgress.total} · ${autoConnectProgress.currentName}`
                   : `CONNECTING · ${activeStreamReceiver?.name ?? 'Global SDR'}...`}
               </span>
             </div>
           )}
 
           {streamState === 'error' && (
-            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-crimson bg-crimson-bg text-crimson text-[11px] font-mono-num max-w-[460px]">
+            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-crimson bg-crimson-bg text-crimson text-[11px] font-mono-num max-w-[300px] xl:max-w-[420px]">
               <WifiOff className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate" title={streamError ?? 'Stream failed'}>
-                STREAM ERROR · {streamError ?? 'Connection failed'}
+                {streamError ?? 'Stream failed'}
               </span>
               <button
                 type="button"
@@ -1739,82 +2520,40 @@ export const SpectrumAnalyzer: React.FC = () => {
           {streamState === 'disconnected' && (
             <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-rule bg-desk text-muted text-[11px] font-mono-num">
               <span className="w-2 h-2 rounded-full bg-muted/60 shrink-0" />
-              <span>STANDBY · NO ACTIVE STREAM</span>
+              <span>STANDBY</span>
             </div>
           )}
 
-          {outOfReceiverRange && (
-            <span
-              className="px-1.5 py-0.5 rounded border border-crimson/70 bg-crimson-bg text-crimson text-[10px] font-mono-num"
-              title="Current tuned frequency is outside this receiver's RF front-end range"
-            >
-              OUT OF RX RANGE ({formatFrequency(effectiveRxMinHz, 0)}–
-              {formatFrequency(effectiveRxMaxHz, 0)})
-            </span>
-          )}
-
-          {autoConnectNotice && (
-            <span className="px-1.5 py-0.5 rounded border border-gold/70 bg-paper-alt text-gold text-[10px] font-mono-num">
-              {autoConnectNotice}
-            </span>
-          )}
-
-          {/* 1-Click Geo-Proximity Auto-Connect Near Target Pin / Map Center */}
+          {/* Primary Gold CTA: 1-Click Geo-Proximity Auto-Connect */}
           <button
             type="button"
             data-testid="autoconnect-btn"
             onClick={handleAutoConnectBest}
             disabled={autoConnecting || Boolean(autoConnectProgress)}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-gold text-[var(--gold-fg)] hover:brightness-110 disabled:opacity-60 transition"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-gold text-[var(--gold-fg)] hover:brightness-110 disabled:opacity-60 transition shrink-0"
             title={
               targetPin
-                ? `Connects to nearest drop-free SDRs covering tuned freq around your map target pin (${targetPin.lat.toFixed(1)}, ${targetPin.lon.toFixed(1)})`
-                : `Connects to nearest drop-free SDRs covering tuned freq around your current map center (${mapCenter.lat.toFixed(1)}, ${mapCenter.lon.toFixed(1)})`
+                ? `Connects nearest drop-free SDR covering tuned freq around map pin (${targetPin.lat.toFixed(1)}, ${targetPin.lon.toFixed(1)})`
+                : `Connects nearest drop-free SDR covering tuned freq around map center (${mapCenter.lat.toFixed(1)}, ${mapCenter.lon.toFixed(1)})`
             }
           >
             <Zap className="w-3 h-3" />
             {autoConnectProgress
               ? `Failover ${autoConnectProgress.attempt}/${autoConnectProgress.total}...`
               : autoConnecting
-                ? 'Hunting Live SDR...'
+                ? 'Hunting SDR...'
                 : streamState === 'error'
-                  ? 'Try Next Live SDR'
+                  ? 'Try Next SDR'
                   : targetPin
                     ? 'Auto-Connect Near Target'
                     : 'Auto-Connect Near Map'}
-          </button>
-
-          {/* Auto-Hop toggle: seamlessly hop to next live SDR on unexpected mid-listen drop (max 3 hops) */}
-          <button
-            type="button"
-            data-testid="auto-hop-toggle"
-            onClick={() => setAutoHopEnabled((v) => !v)}
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono-num transition ${
-              autoHopEnabled
-                ? 'border-forest/70 bg-forest-bg text-forest font-semibold'
-                : 'border-rule bg-desk text-muted hover:text-ink'
-            }`}
-            title="Auto-Hop: automatically switch to the next best in-band live SDR (up to 3 hops) if the remote server drops mid-listen"
-          >
-            Auto-Hop {autoHopEnabled ? 'ON' : 'OFF'}
-          </button>
-
-          {/* Explicit Synthetic Test Signal Generator */}
-          <button
-            type="button"
-            onClick={handleStartSynth}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-rule bg-desk text-[10px] font-mono-num text-gc-slate hover:border-gold hover:text-gold transition"
-            title="Launch explicit simulated full-spectrum test generator (3 Hz – 300 GHz)"
-          >
-            <Sparkles className="w-3 h-3" />
-            Synth Test
           </button>
 
           {streamState !== 'disconnected' && (
             <button
               type="button"
               onClick={handleDisconnect}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-crimson/60 bg-crimson-bg/70 text-crimson text-[10px] font-mono-num hover:bg-crimson-bg transition"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-crimson/60 bg-crimson-bg/70 text-crimson text-[10px] font-mono-num hover:bg-crimson-bg transition shrink-0"
               title="Disconnect active RF stream"
             >
               <Square className="w-2.5 h-2.5 fill-current" />
@@ -1823,42 +2562,100 @@ export const SpectrumAnalyzer: React.FC = () => {
           )}
         </div>
 
-        {/* Quick-Tune HF/VLF Presets */}
-        <div className="flex items-center gap-1 shrink-0">
-          {QUICK_PRESETS.map((p) => {
-            const active = Math.abs(tunedFreqHz - p.freqHz) < 500;
-            return (
-              <button
-                key={p.label}
-                type="button"
-                title={p.desc}
-                onClick={() => handlePresetClick(p)}
-                className={`shrink-0 px-1.5 py-0.5 rounded border text-[10px] font-mono-num transition-colors ${
-                  active
-                    ? 'border-gold bg-paper-alt text-gold font-semibold'
-                    : 'border-rule bg-desk text-gc-slate hover:border-gold hover:text-ink'
-                }`}
-              >
-                {p.label}
-              </button>
-            );
-          })}
+        {/* Right: Categorized Presets Dropdown + LIVE DECODE + DSP & Tools Popover */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            ref={presetsBtnRef}
+            type="button"
+            data-testid="presets-menu-btn"
+            onClick={() => {
+              setDspToolsOpen(false);
+              setBookmarkOpen(false);
+              setPresetsOpen((v) => !v);
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono-num font-semibold transition ${
+              presetsOpen
+                ? 'border-gold bg-gold text-[var(--gold-fg)]'
+                : 'border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold'
+            }`}
+            title="Categorized RF Presets (Military, News & Time, Space & Wideband, Digital & Weather — auto-switches SDR band!)"
+          >
+            <ListFilter className="w-3 h-3" />
+            Presets
+            <ChevronDown className="w-3 h-3" />
+          </button>
+
+          {/* 1-Click Live Decode Quick Strip Toggle */}
+          <button
+            type="button"
+            data-testid="live-decode-btn"
+            onClick={() => {
+              audioRef.current?.ensureStarted();
+              setQuickDecodeOpen((v) => !v);
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono-num font-semibold transition ${
+              quickDecodeOpen
+                ? 'border-gold bg-gold text-[var(--gold-fg)]'
+                : 'border-gold/70 bg-desk text-gold hover:bg-gold hover:text-[var(--gold-fg)]'
+            }`}
+            title="Toggle Live CW / Voice / ALE / WEFAX / SSTV Decoder & Live Translation Strip (Shortcut: L)"
+          >
+            <Terminal className="w-3 h-3" />
+            {quickDecodeOpen
+              ? `DECODE: ${quickDecodeMode === 'voice_stt' ? 'VOICE' : quickDecodeMode.toUpperCase()}`
+              : 'LIVE DECODE'}
+          </button>
+
+          {/* DSP & Tools Popover Button */}
+          <button
+            ref={dspBtnRef}
+            type="button"
+            data-testid="dsp-tools-btn"
+            onClick={() => {
+              setPresetsOpen(false);
+              setBookmarkOpen(false);
+              setDspToolsOpen((v) => !v);
+            }}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono-num font-semibold transition ${
+              dspToolsOpen
+                ? 'border-gold bg-gold text-[var(--gold-fg)]'
+                : audioStats.isRecording
+                  ? 'border-crimson bg-crimson-bg text-crimson'
+                  : 'border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold'
+            }`}
+            title="Colormap, Min/Max dB, Peak Hold, AGC, Squelch, Auto-Hop, Record WAV, Snapshot PNG, Log Intercept & Synth Test"
+          >
+            {audioStats.isRecording ? (
+              <span className="w-2 h-2 rounded-full bg-crimson animate-pulse" />
+            ) : (
+              <SlidersHorizontal className="w-3 h-3" />
+            )}
+            {audioStats.isRecording
+              ? `REC ${formatTimer(audioStats.recordedSeconds)}`
+              : 'DSP & Tools'}
+            <ChevronDown className="w-3 h-3" />
+          </button>
         </div>
       </div>
 
-      {/* Row 2: VFO Frequency Readout + Steps + Demod Modes + Bandwidth + Segmented S-Meter */}
-      <div className="flex items-center justify-between gap-2 px-2 py-1 border-b border-rule bg-paper-alt/60 overflow-x-auto shrink-0">
-        {/* Editable VFO Display + Step Buttons */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="flex items-center gap-1.5 px-2 py-0.5 rounded border border-rule bg-desk">
-            <Radio className="w-3.5 h-3.5 text-gold shrink-0" />
+      {/* ===================================================================
+          ROW 2: TUNER & SIGNAL BAR (fits cleanly inside <=830px at 1280x800 with zero right-edge clipping)
+         =================================================================== */}
+      <div
+        data-testid="rf-tuner-row"
+        className="flex items-center justify-between gap-1 px-1.5 2xl:px-2 py-1 border-b border-rule bg-paper-alt/60 overflow-x-auto shrink-0"
+      >
+        {/* Editable Gold VFO + Compact Steps + Snap 5k + Peak Snap (AFC) */}
+        <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1 px-1.5 py-0.5 rounded border border-rule bg-desk">
+            <Radio className="w-3 h-3 text-gold shrink-0" />
             {editingFreq ? (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   commitFreqEdit();
                 }}
-                className="flex items-center gap-1"
+                className="flex items-center"
               >
                 <input
                   type="text"
@@ -1869,8 +2666,8 @@ export const SpectrumAnalyzer: React.FC = () => {
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') setEditingFreq(false);
                   }}
-                  placeholder="e.g. 10000k or 14.074M"
-                  className="w-36 bg-paper px-1.5 py-0.5 text-xs font-mono-num text-gold border border-gold rounded outline-none"
+                  placeholder="10000k / 40M"
+                  className="w-24 bg-paper px-1 py-0.5 text-[11px] font-mono-num text-gold border border-gold rounded outline-none"
                 />
               </form>
             ) : (
@@ -1884,20 +2681,20 @@ export const SpectrumAnalyzer: React.FC = () => {
                   );
                   setEditingFreq(true);
                 }}
-                title="Click to enter exact frequency (supports Hz, k, M, G)"
-                className="flex items-baseline gap-2 text-left group"
+                title="Click to type exact frequency (supports Hz, k, M, G)"
+                className="flex items-baseline gap-1.5 text-left group"
               >
-                <span className="text-sm font-bold font-mono-num text-gold group-hover:underline">
+                <span className="text-xs 2xl:text-[13px] font-bold font-mono-num text-gold group-hover:underline">
                   {vfo.primary}
                 </span>
-                <span className="text-[10px] font-mono-num text-muted">
+                <span className="hidden 2xl:inline text-[10px] font-mono-num text-muted">
                   {vfo.secondary}
                 </span>
               </button>
             )}
           </div>
 
-          {/* Step buttons + Snap 5k broadcast carrier alignment */}
+          {/* Compact Step Strip + Snap 5k + Peak Snap (AFC) */}
           <div className="inline-flex items-center rounded border border-rule overflow-hidden bg-desk">
             {STEP_BUTTONS.map((step) => (
               <button
@@ -1907,8 +2704,8 @@ export const SpectrumAnalyzer: React.FC = () => {
                   audioRef.current?.ensureStarted();
                   handleCanvasTune(tunedFreqHz + step.deltaHz, true);
                 }}
-                className="px-1.5 py-0.5 text-[10px] font-mono-num text-ink-2 hover:bg-paper-alt hover:text-gold border-r border-rule transition-colors"
-                title={`Step ${step.deltaHz > 0 ? '+' : ''}${step.deltaHz} Hz`}
+                className="px-1 py-0.5 text-[9px] 2xl:text-[10px] font-mono-num text-ink-2 hover:bg-paper-alt hover:text-gold border-r border-rule transition-colors"
+                title={`Step ${step.deltaHz > 0 ? '+' : ''}${step.deltaHz} Hz (Shortcuts: [ / ])`}
               >
                 {step.label}
               </button>
@@ -1921,16 +2718,26 @@ export const SpectrumAnalyzer: React.FC = () => {
                 const snapped = Math.max(5000, Math.round(tunedFreqHz / 5000) * 5000);
                 handleCanvasTune(snapped, true);
               }}
-              className="px-1.5 py-0.5 text-[10px] font-mono-num font-semibold text-gold bg-paper-alt/80 hover:bg-gold hover:text-[var(--gold-fg)] transition-colors"
-              title="Snap tuned frequency to the nearest exact 5.0 kHz ITU shortwave broadcast carrier"
+              className="px-1 2xl:px-1.5 py-0.5 text-[9px] 2xl:text-[10px] font-mono-num font-semibold text-gold bg-paper-alt/80 hover:bg-gold hover:text-[var(--gold-fg)] border-r border-rule transition-colors"
+              title="Snap tuned frequency to nearest 5.0 kHz broadcast carrier (Shortcut: S)"
             >
               Snap 5k
+            </button>
+            <button
+              type="button"
+              data-testid="peak-snap-btn"
+              onClick={handlePeakSnap}
+              className="inline-flex items-center gap-0.5 px-1 2xl:px-1.5 py-0.5 text-[9px] 2xl:text-[10px] font-mono-num font-semibold text-forest bg-forest-bg/50 hover:bg-forest hover:text-[var(--gold-fg)] transition-colors"
+              title="Peak Snap (AFC): lock VFO onto strongest live RF signal peak within ±4 kHz"
+            >
+              <Crosshair className="w-2.5 h-2.5 shrink-0" />
+              Peak
             </button>
           </div>
         </div>
 
-        {/* Demodulator Mode + Manual Bandwidth Selector */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        {/* Demodulator Modes + Manual BW Selector */}
+        <div className="flex items-center gap-1 shrink-0">
           <div className="inline-flex items-center rounded border border-rule overflow-hidden bg-desk">
             {DEMOD_MODES.map((m) => {
               const active = demodMode === m;
@@ -1938,12 +2745,13 @@ export const SpectrumAnalyzer: React.FC = () => {
                 <button
                   key={m}
                   type="button"
+                  data-testid={`mode-btn-${m}`}
                   onClick={() => {
                     audioRef.current?.ensureStarted();
                     setDemodMode(m);
                   }}
                   title={`Demodulate ${m.toUpperCase()} (${DEFAULT_PASSBANDS[m].low}..${DEFAULT_PASSBANDS[m].high} Hz)`}
-                  className={`px-2 py-0.5 text-[10px] font-mono-num font-semibold uppercase border-r last:border-r-0 border-rule transition-colors ${
+                  className={`px-1 2xl:px-1.5 py-0.5 text-[9px] 2xl:text-[10px] font-mono-num font-semibold uppercase border-r last:border-r-0 border-rule transition-colors ${
                     active
                       ? 'bg-gold text-[var(--gold-fg)]'
                       : 'text-gc-slate hover:bg-paper-alt hover:text-ink'
@@ -1955,218 +2763,133 @@ export const SpectrumAnalyzer: React.FC = () => {
             })}
           </div>
 
-          <label className="inline-flex items-center gap-1 text-[10px] font-mono-num text-muted">
-            <span>BW</span>
-            <select
-              data-testid="bw-select"
-              value={
-                BANDWIDTH_PRESETS_HZ.some((bw) => Math.abs(bw - currentBwHz) <= 5)
-                  ? String(
-                      BANDWIDTH_PRESETS_HZ.find((bw) => Math.abs(bw - currentBwHz) <= 5)!,
-                    )
-                  : '__custom__'
-              }
-              onChange={(e) => {
-                if (e.target.value === '__custom__') return;
-                const bw = Number(e.target.value);
-                const pb = buildPassbandForBandwidth(demodMode, bw);
-                handlePassbandChange(pb.low, pb.high, true);
-              }}
-              className="bg-desk border border-rule rounded px-1 py-0.5 text-[10px] font-mono-num text-ink outline-none focus:border-gold"
-              title={`Current passband: ${passband.low} Hz to ${passband.high} Hz`}
-            >
-              {!BANDWIDTH_PRESETS_HZ.some((bw) => Math.abs(bw - currentBwHz) <= 5) && (
-                <option value="__custom__">
-                  Custom{' '}
-                  {currentBwHz >= 1000
-                    ? `${(currentBwHz / 1000).toFixed(2)} kHz`
-                    : `${currentBwHz} Hz`}
-                </option>
-              )}
-              {BANDWIDTH_PRESETS_HZ.map((bw) => (
-                <option key={bw} value={String(bw)}>
-                  {bw >= 1000 ? `${(bw / 1000).toFixed(1)} kHz` : `${bw} Hz`}
-                </option>
-              ))}
-            </select>
-          </label>
+          <select
+            data-testid="bw-select"
+            value={
+              BANDWIDTH_PRESETS_HZ.some((bw) => Math.abs(bw - currentBwHz) <= 5)
+                ? String(
+                    BANDWIDTH_PRESETS_HZ.find((bw) => Math.abs(bw - currentBwHz) <= 5)!,
+                  )
+                : '__custom__'
+            }
+            onChange={(e) => {
+              if (e.target.value === '__custom__') return;
+              const bw = Number(e.target.value);
+              const pb = buildPassbandForBandwidth(demodMode, bw);
+              handlePassbandChange(pb.low, pb.high, true);
+            }}
+            className="bg-desk border border-rule rounded px-0.5 2xl:px-1 py-0.5 text-[9px] 2xl:text-[10px] font-mono-num text-ink outline-none focus:border-gold w-[46px] 2xl:w-auto"
+            title={`Audio filter passband: ${passband.low} Hz to ${passband.high} Hz`}
+          >
+            {!BANDWIDTH_PRESETS_HZ.some((bw) => Math.abs(bw - currentBwHz) <= 5) && (
+              <option value="__custom__">
+                {currentBwHz >= 1000
+                  ? `${(currentBwHz / 1000).toFixed(2)}k`
+                  : `${currentBwHz}Hz`}
+              </option>
+            )}
+            {BANDWIDTH_PRESETS_HZ.map((bw) => (
+              <option key={bw} value={String(bw)}>
+                {bw >= 1000 ? `${(bw / 1000).toFixed(1)}k` : `${bw}Hz`}
+              </option>
+            ))}
+          </select>
         </div>
 
-        {/* Crisp Segmented S-Meter (S1..S9..+40dB + numeric dBm) */}
-        <div className="flex items-center gap-2 px-2 py-0.5 rounded border border-rule bg-desk">
-          <div className="flex flex-col">
-            <div className="flex items-center gap-0.5">
-              {Array.from({ length: 15 }, (_, idx) => {
-                const segNum = idx + 1;
-                const lit = segNum <= sMeter.segments;
-                const isOver = segNum > 9;
-                const isHigh = segNum >= 13;
-                const bg = !lit
-                  ? 'bg-rule/45'
-                  : isHigh
-                    ? 'bg-crimson'
-                    : isOver
-                      ? 'bg-gold'
-                      : 'bg-forest';
-                return (
-                  <span
-                    key={segNum}
-                    className={`w-1.5 h-2.5 rounded-[1px] transition-colors duration-75 ${bg}`}
-                  />
-                );
-              })}
+        {/* Compact S-Meter + Zoom -/+ + Auto-Lvl + Audio Mute/Volume */}
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Compact Segmented S-Meter (full 15-bar LED at 2xl >=1536px; crisp numeric badge at 1280px) */}
+          <div className="flex items-center gap-1 px-1 2xl:px-1.5 py-0.5 rounded border border-rule bg-desk">
+            <div className="hidden 2xl:flex flex-col">
+              <div className="flex items-center gap-px">
+                {Array.from({ length: 15 }, (_, idx) => {
+                  const segNum = idx + 1;
+                  const lit = segNum <= sMeter.segments;
+                  const isOver = segNum > 9;
+                  const isHigh = segNum >= 13;
+                  const bg = !lit
+                    ? 'bg-rule/45'
+                    : isHigh
+                      ? 'bg-crimson'
+                      : isOver
+                        ? 'bg-gold'
+                        : 'bg-forest';
+                  return (
+                    <span
+                      key={segNum}
+                      className={`w-1 h-2.5 rounded-[1px] transition-colors duration-75 ${bg}`}
+                    />
+                  );
+                })}
+              </div>
+              <div className="flex justify-between text-[7px] font-mono-num text-muted leading-none mt-0.5">
+                <span>S1</span>
+                <span>S9</span>
+                <span className="text-crimson">+40</span>
+              </div>
             </div>
-            <div className="flex justify-between text-[7px] font-mono-num text-muted leading-none mt-0.5">
-              <span>S1</span>
-              <span>S5</span>
-              <span>S9</span>
-              <span className="text-gold">+20</span>
-              <span className="text-crimson">+40</span>
+            <div className="text-right font-mono-num leading-none min-w-[40px] 2xl:min-w-[54px]">
+              <div className="text-[9px] 2xl:text-[10px] font-bold text-ink">
+                {smeterDbm !== null ? `${smeterDbm.toFixed(0)}dBm` : '---'}
+              </div>
+              <div className="text-[8px] text-gold mt-0.5">{sMeter.label}</div>
             </div>
           </div>
-          <div className="text-right font-mono-num leading-tight min-w-[66px]">
-            <div className="text-[11px] font-bold text-ink">
-              {smeterDbm !== null ? `${smeterDbm.toFixed(1)} dBm` : '---.- dBm'}
-            </div>
-            <div className="text-[9px] text-gold">{sMeter.label}</div>
-          </div>
-        </div>
-      </div>
 
-      {/* Row 3: DSP / Waterfall Controls + Audio + WAV Record + Snapshot + Bookmark */}
-      <div className="flex items-center justify-between gap-2 px-2 py-1 border-b border-rule bg-paper text-[10px] font-mono-num overflow-x-auto shrink-0">
-        {/* Left: Zoom, Colormap, Min/Max dB, Auto-Level, Peak Hold */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Zoom 0..14 */}
-          <div className="inline-flex items-center gap-1">
+          {/* Zoom -/+ & Auto-Level */}
+          <div className="inline-flex items-center gap-0.5 font-mono-num text-[9px] 2xl:text-[10px]">
             <button
               type="button"
+              data-testid="zoom-out-btn"
               onClick={() => applyZoom(zoom - 1)}
               disabled={zoom <= 0}
               className="p-0.5 rounded border border-rule bg-desk text-ink-2 hover:border-gold disabled:opacity-40"
-              title="Zoom Out"
+              title="Zoom Out (Shortcut: -)"
             >
               <ZoomOut className="w-3 h-3" />
             </button>
-            <input
-              type="range"
-              min={0}
-              max={streamReceiverInfo?.zoom_max ?? 14}
-              value={zoom}
-              onChange={(e) => applyZoom(Number(e.target.value))}
-              className="ri-slider w-14"
-              title={`Waterfall Zoom Z${zoom}`}
-            />
+            <span className="text-gold text-[9px] 2xl:text-[10px] w-4 2xl:w-5 text-center">
+              Z{zoom}
+            </span>
             <button
               type="button"
+              data-testid="zoom-in-btn"
               onClick={() => applyZoom(zoom + 1)}
               disabled={zoom >= (streamReceiverInfo?.zoom_max ?? 14)}
               className="p-0.5 rounded border border-rule bg-desk text-ink-2 hover:border-gold disabled:opacity-40"
-              title="Zoom In"
+              title="Zoom In (Shortcut: +)"
             >
               <ZoomIn className="w-3 h-3" />
             </button>
-            <span className="text-gold w-7">Z{zoom}</span>
-          </div>
-
-          {/* Colormap selector with swatch */}
-          <div className="inline-flex items-center gap-1">
-            <span
-              className="w-5 h-3 rounded-sm border border-rule shrink-0"
-              style={{ background: getColormapGradientCss(colormap, 'to right') }}
-            />
-            <select
-              value={colormap}
-              onChange={(e) => setColormap(e.target.value as ColormapName)}
-              className="bg-desk border border-rule rounded px-1 py-0.5 text-[10px] text-ink outline-none focus:border-gold"
-              title="Waterfall Colormap"
-            >
-              {COLORMAP_LIST.map((cm) => (
-                <option key={cm.id} value={cm.id}>
-                  {cm.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Min / Max dB + Auto-Level */}
-          <div className="inline-flex items-center gap-1.5">
-            <span className="text-muted">MIN {minDb}</span>
-            <input
-              type="range"
-              min={-145}
-              max={Math.min(-20, maxDb - 15)}
-              value={minDb}
-              onChange={(e) => setMinDb(Number(e.target.value))}
-              className="ri-slider w-14"
-              title="Waterfall Floor (Min dBm)"
-            />
-            <span className="text-muted">MAX {maxDb}</span>
-            <input
-              type="range"
-              min={Math.max(-120, minDb + 15)}
-              max={10}
-              value={maxDb}
-              onChange={(e) => setMaxDb(Number(e.target.value))}
-              className="ri-slider w-14"
-              title="Waterfall Ceiling (Max dBm)"
-            />
             <button
               type="button"
+              data-testid="auto-lvl-btn"
               onClick={handleAutoLevel}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold"
+              className="px-1 2xl:px-1.5 py-0.5 rounded border border-rule bg-desk text-[9px] 2xl:text-[10px] text-ink-2 hover:border-gold hover:text-gold"
               title="Auto-Level waterfall dynamic range from live P10/P98 bins"
             >
-              <SlidersHorizontal className="w-2.5 h-2.5" />
               Auto-Lvl
             </button>
           </div>
 
-          {/* Peak Hold Toggle + Reset */}
-          <div className="inline-flex items-center gap-0.5">
-            <button
-              type="button"
-              onClick={() => setShowPeakHold((v) => !v)}
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-l border text-[10px] ${
-                showPeakHold
-                  ? 'border-crimson/80 bg-crimson-bg text-crimson'
-                  : 'border-rule bg-desk text-muted hover:text-ink'
-              }`}
-              title="Toggle Peak-Hold Spectrum Trace"
-            >
-              <Activity className="w-2.5 h-2.5" />
-              Peak
-            </button>
-            <button
-              type="button"
-              onClick={() => waterfallRef.current?.resetPeakHold()}
-              className="px-1 py-0.5 rounded-r border border-l-0 border-rule bg-desk text-muted hover:text-gold"
-              title="Reset Peak-Hold Trace"
-            >
-              <RotateCcw className="w-2.5 h-2.5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Right: Audio (Mute/Vol/Squelch/AGC) + WAV Rec + PNG Snapshot + Bookmark */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* AudioContext autoplay unlock prompt when browser suspends audio */}
+          {/* AudioContext unlock button (only when suspended & unmuted) */}
           {streamState === 'connected' && audioStats.isSuspended && !muted && (
             <button
               type="button"
               onClick={() => audioRef.current?.resume()}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-gold bg-gold text-[var(--gold-fg)] font-semibold animate-pulse"
+              className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded border border-gold bg-gold text-[var(--gold-fg)] text-[9px] font-mono-num font-semibold animate-pulse"
               title="Click to resume Web Audio playback"
             >
               <Volume2 className="w-3 h-3" />
-              Enable Audio
+              Audio
             </button>
           )}
 
           {/* Mute + Volume */}
-          <div className="inline-flex items-center gap-1">
+          <div className="inline-flex items-center gap-0.5 2xl:gap-1">
             <button
               type="button"
+              data-testid="mute-btn"
               onClick={() => {
                 audioRef.current?.ensureStarted();
                 setMuted((m) => !m);
@@ -2176,12 +2899,13 @@ export const SpectrumAnalyzer: React.FC = () => {
                   ? 'border-crimson bg-crimson-bg text-crimson'
                   : 'border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold'
               }`}
-              title={muted ? 'Unmute Demodulated Audio' : 'Mute Demodulated Audio'}
+              title={muted ? 'Unmute Audio (Shortcut: M)' : 'Mute Audio (Shortcut: M)'}
             >
               {muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
             </button>
             <input
               type="range"
+              data-testid="volume-slider"
               min={0}
               max={100}
               value={Math.round(volume * 100)}
@@ -2190,159 +2914,337 @@ export const SpectrumAnalyzer: React.FC = () => {
                 setVolume(Number(e.target.value) / 100);
                 if (muted && Number(e.target.value) > 0) setMuted(false);
               }}
-              className="ri-slider w-14"
+              className="ri-slider w-9 2xl:w-12"
               title={`Audio Volume ${Math.round(volume * 100)}%`}
             />
           </div>
-
-          {/* Squelch */}
-          <div className="inline-flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setSquelchEnabled((v) => !v)}
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border ${
-                squelchEnabled
-                  ? audioStats.squelchOpen
-                    ? 'border-forest bg-forest-bg text-forest'
-                    : 'border-gold bg-paper-alt text-gold'
-                  : 'border-rule bg-desk text-muted hover:text-ink'
-              }`}
-              title="Toggle S-Meter Squelch Gate"
-            >
-              SQ {squelchEnabled ? `${squelchDbm}` : 'OFF'}
-            </button>
-            {squelchEnabled && (
-              <input
-                type="range"
-                min={-130}
-                max={-40}
-                value={squelchDbm}
-                onChange={(e) => setSquelchDbm(Number(e.target.value))}
-                className="ri-slider w-12"
-                title={`Squelch Threshold ${squelchDbm} dBm`}
-              />
-            )}
-          </div>
-
-          {/* AGC Toggle */}
-          <div className="inline-flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setAgcEnabled((v) => !v)}
-              className={`px-1.5 py-0.5 rounded border ${
-                agcEnabled
-                  ? 'border-forest/70 bg-forest-bg text-forest'
-                  : 'border-gold bg-paper-alt text-gold'
-              }`}
-              title="Toggle Receiver Automatic Gain Control"
-            >
-              {agcEnabled ? 'AGC' : `GAIN ${manGain}`}
-            </button>
-            {!agcEnabled && (
-              <input
-                type="range"
-                min={0}
-                max={120}
-                value={manGain}
-                onChange={(e) => setManGain(Number(e.target.value))}
-                className="ri-slider w-12"
-                title={`Manual RF Gain ${manGain} dB`}
-              />
-            )}
-          </div>
-
-          {/* 1-Click Live Decode Quick Strip Toggle */}
-          <button
-            type="button"
-            onClick={() => {
-              audioRef.current?.ensureStarted();
-              setQuickDecodeOpen((v) => !v);
-            }}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-semibold transition ${
-              quickDecodeOpen
-                ? 'border-gold bg-gold text-[var(--gold-fg)]'
-                : 'border-gold/70 bg-desk text-gold hover:bg-gold hover:text-[var(--gold-fg)]'
-            }`}
-            title="Toggle 1-click Live CW / Voice / ALE / WEFAX / SSTV Decoder Strip right above the waterfall"
-          >
-            <Terminal className="w-3 h-3" />
-            {quickDecodeOpen ? `DECODE: ${quickDecodeMode === 'voice_stt' ? 'VOICE' : quickDecodeMode.toUpperCase()}` : 'LIVE DECODE'}
-          </button>
-
-          {/* Live WAV Recorder */}
-          <button
-            type="button"
-            onClick={handleToggleRecord}
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border transition ${
-              audioStats.isRecording
-                ? 'border-crimson bg-crimson-bg text-crimson font-semibold animate-pulse'
-                : 'border-rule bg-desk text-ink-2 hover:border-crimson hover:text-crimson'
-            }`}
-            title={
-              audioStats.isRecording
-                ? 'Stop recording and download 16-bit PCM WAV'
-                : 'Record live demodulated audio to WAV'
-            }
-          >
-            <Circle
-              className={`w-2.5 h-2.5 ${audioStats.isRecording ? 'fill-current' : ''}`}
-            />
-            {audioStats.isRecording
-              ? `REC ${formatTimer(audioStats.recordedSeconds)}`
-              : 'WAV'}
-          </button>
-
-          {/* PNG Snapshot */}
-          <button
-            type="button"
-            onClick={handleSnapshot}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold"
-            title="Export Spectrum + Waterfall Snapshot PNG"
-          >
-            <Camera className="w-3 h-3" />
-            PNG
-          </button>
-
-          {/* Bookmark Intercept */}
-          <button
-            type="button"
-            onClick={handleOpenBookmark}
-            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border transition ${
-              bmSavedFlash
-                ? 'border-forest bg-forest-bg text-forest'
-                : bookmarkOpen
-                  ? 'border-gold bg-gold text-[var(--gold-fg)]'
-                  : 'border-rule bg-desk text-gold hover:border-gold'
-            }`}
-            title="Bookmark current RF signal to Intercept Log"
-          >
-            {bmSavedFlash ? (
-              <>
-                <Check className="w-3 h-3" />
-                Saved
-              </>
-            ) : (
-              <>
-                <BookmarkPlus className="w-3 h-3" />
-                Log
-              </>
-            )}
-          </button>
-
-          {/* Compact Stream Telemetry */}
-          {streamState === 'connected' && (
-            <span className="hidden 2xl:inline text-[9px] text-muted">
-              {formatFrequency(wfSpanHz, 1)} · {wfFps}Hz · {audioStats.bufferMs}ms
-            </span>
-          )}
         </div>
       </div>
+
+      {/* ===================================================================
+          POPOVER 1: CATEGORIZED RF PRESETS (Military / News & Time / Space & Wideband / Digital & Weather)
+         =================================================================== */}
+      {presetsOpen && (
+        <div
+          ref={presetsPopRef}
+          data-testid="presets-menu-popover"
+          className="absolute right-2 top-[34px] z-40 w-[520px] max-w-[calc(100%-16px)] max-h-[calc(100%-40px)] overflow-y-auto rounded border border-gold bg-paper p-2 shadow-panel space-y-1.5"
+        >
+          <div className="flex items-center justify-between border-b border-rule pb-1">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-gold font-mono-num">
+              Categorized RF Presets · Auto-Band SDR Hop
+            </span>
+            <button
+              type="button"
+              onClick={() => setPresetsOpen(false)}
+              className="p-0.5 text-muted hover:text-ink"
+              title="Close Presets (Esc)"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {PRESET_CATEGORIES.map((cat) => (
+              <div
+                key={cat.id}
+                className="rounded border border-rule bg-desk p-1 space-y-0.5"
+              >
+                <div className="text-[9px] font-bold uppercase tracking-wider text-gold font-mono-num px-1">
+                  {cat.title}
+                </div>
+                <div className="space-y-0.5">
+                  {cat.items.map((p) => {
+                    const active = Math.abs(tunedFreqHz - p.freqHz) < 500;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        data-testid={`preset-item-${p.id}`}
+                        onClick={() => handlePresetClick(p)}
+                        title={p.desc}
+                        className={`w-full text-left flex items-center justify-between gap-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono-num transition-colors ${
+                          active
+                            ? 'bg-gold text-[var(--gold-fg)] font-semibold'
+                            : 'hover:bg-paper-alt text-ink-2 hover:text-gold'
+                        }`}
+                      >
+                        <span className="truncate font-medium">{p.label}</span>
+                        <span className="shrink-0 flex items-center gap-1 text-[9px] opacity-85">
+                          {p.badge && (
+                            <span
+                              className={`px-1 rounded border text-[8px] ${
+                                active
+                                  ? 'border-[var(--gold-fg)]/40'
+                                  : 'border-gold/50 text-gold'
+                              }`}
+                            >
+                              {p.badge}
+                            </span>
+                          )}
+                          <span>{formatFrequency(p.freqHz, p.freqHz >= 1e6 ? 2 : 0)}</span>
+                          <span className="uppercase opacity-75">{p.mode}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================
+          POPOVER 2: DSP & TOOLS (Colormap, Min/Max dB, Peak Hold, AGC, Squelch, Auto-Hop, WAV, PNG, Log, Synth)
+         =================================================================== */}
+      {dspToolsOpen && (
+        <div
+          ref={dspPopRef}
+          data-testid="dsp-tools-popover"
+          className="absolute right-2 top-[34px] z-40 w-[330px] max-w-[calc(100%-16px)] max-h-[calc(100%-40px)] overflow-y-auto rounded border border-gold bg-paper p-2 shadow-panel space-y-1.5 text-[10px] font-mono-num"
+        >
+          <div className="flex items-center justify-between border-b border-rule pb-1">
+            <span className="font-bold uppercase tracking-wider text-gold">
+              DSP, Display & Capture Tools
+            </span>
+            <button
+              type="button"
+              onClick={() => setDspToolsOpen(false)}
+              className="p-0.5 text-muted hover:text-ink"
+              title="Close DSP & Tools (Esc)"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Section A: Waterfall & Spectrum Display */}
+          <div className="rounded border border-rule bg-desk p-2 space-y-2">
+            <div className="text-[9px] uppercase tracking-wider text-muted font-bold">
+              Spectrum & Waterfall Display
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-gc-slate">Colormap</span>
+              <div className="inline-flex items-center gap-1.5">
+                <span
+                  className="w-8 h-3 rounded-sm border border-rule shrink-0"
+                  style={{ background: getColormapGradientCss(colormap, 'to right') }}
+                />
+                <select
+                  value={colormap}
+                  onChange={(e) => setColormap(e.target.value as ColormapName)}
+                  className="bg-paper border border-rule rounded px-1.5 py-0.5 text-[10px] text-ink outline-none focus:border-gold"
+                >
+                  {COLORMAP_LIST.map((cm) => (
+                    <option key={cm.id} value={cm.id}>
+                      {cm.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-gc-slate w-16">Min {minDb}</span>
+              <input
+                type="range"
+                min={-145}
+                max={Math.min(-20, maxDb - 15)}
+                value={minDb}
+                onChange={(e) => setMinDb(Number(e.target.value))}
+                className="ri-slider flex-1"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-gc-slate w-16">Max {maxDb}</span>
+              <input
+                type="range"
+                min={Math.max(-120, minDb + 15)}
+                max={10}
+                value={maxDb}
+                onChange={(e) => setMaxDb(Number(e.target.value))}
+                className="ri-slider flex-1"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-1.5 pt-0.5">
+              <div className="inline-flex items-center">
+                <button
+                  type="button"
+                  onClick={() => setShowPeakHold((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-l border ${
+                    showPeakHold
+                      ? 'border-crimson/80 bg-crimson-bg text-crimson'
+                      : 'border-rule bg-paper text-muted hover:text-ink'
+                  }`}
+                >
+                  <Activity className="w-3 h-3" />
+                  Peak Hold {showPeakHold ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => waterfallRef.current?.resetPeakHold()}
+                  className="px-1.5 py-0.5 rounded-r border border-l-0 border-rule bg-paper text-muted hover:text-gold"
+                  title="Reset Peak-Hold Trace"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handleAutoLevel}
+                className="px-2 py-0.5 rounded border border-rule bg-paper text-gold hover:border-gold"
+              >
+                Auto-Level
+              </button>
+            </div>
+          </div>
+
+          {/* Section B: Receiver DSP & Session Resilience */}
+          <div className="rounded border border-rule bg-desk p-2 space-y-2">
+            <div className="text-[9px] uppercase tracking-wider text-muted font-bold">
+              Receiver DSP & Resilience
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setAgcEnabled((v) => !v)}
+                className={`px-2 py-0.5 rounded border ${
+                  agcEnabled
+                    ? 'border-forest/70 bg-forest-bg text-forest font-semibold'
+                    : 'border-gold bg-paper-alt text-gold'
+                }`}
+              >
+                {agcEnabled ? 'AGC ON' : `MAN GAIN ${manGain}dB`}
+              </button>
+              {!agcEnabled && (
+                <input
+                  type="range"
+                  min={0}
+                  max={120}
+                  value={manGain}
+                  onChange={(e) => setManGain(Number(e.target.value))}
+                  className="ri-slider flex-1"
+                />
+              )}
+              <button
+                type="button"
+                data-testid="auto-hop-toggle"
+                onClick={() => setAutoHopEnabled((v) => !v)}
+                className={`px-2 py-0.5 rounded border ${
+                  autoHopEnabled
+                    ? 'border-forest/70 bg-forest-bg text-forest font-semibold'
+                    : 'border-rule bg-paper text-muted hover:text-ink'
+                }`}
+                title="Automatically switch to next live SDR (up to 3 hops) if remote server drops mid-listen"
+              >
+                Auto-Hop {autoHopEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setSquelchEnabled((v) => !v)}
+                className={`px-2 py-0.5 rounded border shrink-0 ${
+                  squelchEnabled
+                    ? audioStats.squelchOpen
+                      ? 'border-forest bg-forest-bg text-forest'
+                      : 'border-gold bg-paper-alt text-gold'
+                    : 'border-rule bg-paper text-muted hover:text-ink'
+                }`}
+              >
+                Squelch {squelchEnabled ? `${squelchDbm} dBm` : 'OFF'}
+              </button>
+              {squelchEnabled && (
+                <input
+                  type="range"
+                  min={-130}
+                  max={-40}
+                  value={squelchDbm}
+                  onChange={(e) => setSquelchDbm(Number(e.target.value))}
+                  className="ri-slider flex-1"
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Section C: Capture, Logging & Synth Test */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={handleToggleRecord}
+              className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded border transition ${
+                audioStats.isRecording
+                  ? 'border-crimson bg-crimson-bg text-crimson font-semibold animate-pulse'
+                  : 'border-rule bg-desk text-ink-2 hover:border-crimson hover:text-crimson'
+              }`}
+            >
+              <Circle
+                className={`w-2.5 h-2.5 ${audioStats.isRecording ? 'fill-current' : ''}`}
+              />
+              {audioStats.isRecording
+                ? `Stop WAV (${formatTimer(audioStats.recordedSeconds)})`
+                : 'Record WAV'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                handleSnapshot();
+                setDspToolsOpen(false);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded border border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold"
+            >
+              <Camera className="w-3 h-3" />
+              Snapshot PNG
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDspToolsOpen(false);
+                handleOpenBookmark();
+              }}
+              className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded border transition ${
+                bmSavedFlash
+                  ? 'border-forest bg-forest-bg text-forest'
+                  : 'border-rule bg-desk text-gold hover:border-gold'
+              }`}
+            >
+              {bmSavedFlash ? <Check className="w-3 h-3" /> : <BookmarkPlus className="w-3 h-3" />}
+              {bmSavedFlash ? 'Saved!' : 'Log Intercept'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleStartSynth}
+              className="inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded border border-gold/60 bg-desk text-gold hover:bg-paper-alt"
+              title="Launch explicit simulated full-spectrum test generator (3 Hz – 300 GHz)"
+            >
+              <Sparkles className="w-3 h-3" />
+              Synth Test
+            </button>
+          </div>
+
+          {streamState === 'connected' && (
+            <div className="flex items-center justify-between pt-1 border-t border-rule/70 text-[9px] text-muted">
+              <span>Span {formatFrequency(wfSpanHz, 1)}</span>
+              <span>
+                {wfFps} FPS · Audio {audioStats.bufferMs}ms
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Inline Bookmark Intercept Quick-Save Popover */}
       {bookmarkOpen && (
         <form
           onSubmit={handleSaveBookmark}
-          className="absolute right-2 top-[94px] z-30 w-80 rounded border border-gold bg-paper p-3 shadow-panel space-y-2 text-xs"
+          className="absolute right-2 top-[34px] z-40 w-80 max-w-[calc(100%-16px)] rounded border border-gold bg-paper p-3 shadow-panel space-y-2 text-xs"
         >
           <div className="flex items-center justify-between border-b border-rule pb-1.5">
             <span className="font-semibold text-gold font-mono-num uppercase tracking-wider text-[11px]">
@@ -2762,6 +3664,298 @@ export const SpectrumAnalyzer: React.FC = () => {
           onBandSelect={handleBandSelect}
           onZoomDelta={handleZoomDelta}
         />
+
+        {/* Floating Live Station Identity Pill + Smart Mode Hints + Auto-Switch Notice */}
+        {hasFloatingHud && (
+          <div className="pointer-events-none absolute top-1.5 left-[52px] right-5 z-20 flex flex-wrap items-center gap-1.5">
+            {/* Live ON AIR EiBi Station Pill */}
+            {activeEibiMatch && (
+              <div
+                data-testid="live-station-pill"
+                className="pointer-events-auto inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-forest/80 bg-forest-bg/95 text-forest text-[10px] font-mono-num shadow-sm backdrop-blur-sm"
+                title={`EiBi schedule: ${activeEibiMatch.station} · ${activeEibiMatch.freq_khz.toFixed(1)} kHz · ${activeEibiMatch.time_utc} UTC`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-forest animate-pulse shrink-0" />
+                <span className="font-bold">ON AIR</span>
+                <span className="text-ink font-semibold truncate max-w-[200px]">
+                  {activeEibiMatch.station}
+                </span>
+                {activeEibiMatch.language && (
+                  <span className="px-1 rounded bg-desk/80 border border-forest/50 text-[9px] uppercase">
+                    {activeEibiMatch.language}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Smart Mode Hint A: HF NBFM Trap */}
+            {showHfFmTrapHint && (
+              <div
+                data-testid="smart-mode-hint"
+                className="pointer-events-auto inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-gold bg-paper/95 text-gold text-[10px] font-mono-num shadow-sm backdrop-blur-sm"
+              >
+                <span>HF is AM/SSB, not FM →</span>
+                <button
+                  type="button"
+                  data-testid="hint-switch-am"
+                  onClick={() => {
+                    audioRef.current?.ensureStarted();
+                    setDemodMode('am');
+                  }}
+                  className="px-1.5 py-px rounded bg-gold text-[var(--gold-fg)] font-bold hover:brightness-110"
+                >
+                  Switch AM
+                </button>
+                <button
+                  type="button"
+                  data-testid="hint-switch-usb"
+                  onClick={() => {
+                    audioRef.current?.ensureStarted();
+                    setDemodMode('usb');
+                  }}
+                  className="px-1.5 py-px rounded border border-gold/80 bg-desk text-gold font-semibold hover:bg-paper-alt"
+                >
+                  Switch USB
+                </button>
+              </div>
+            )}
+
+            {/* Smart Mode Hint B: Active AM Broadcast Carrier in non-AM Mode */}
+            {showBroadcastAmHint && activeEibiMatch && (
+              <div
+                data-testid="smart-mode-hint"
+                className="pointer-events-auto inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-gold/80 bg-paper/95 text-gold text-[10px] font-mono-num shadow-sm backdrop-blur-sm"
+              >
+                <span>Broadcast carrier →</span>
+                <button
+                  type="button"
+                  data-testid="hint-switch-am-snap"
+                  onClick={() => {
+                    audioRef.current?.ensureStarted();
+                    setDemodMode('am');
+                    handleCanvasTune(activeEibiMatch.freq_hz, true);
+                  }}
+                  className="px-1.5 py-px rounded bg-gold text-[var(--gold-fg)] font-bold hover:brightness-110"
+                >
+                  AM + Snap
+                </button>
+              </div>
+            )}
+
+            {/* Smart Coverage Notice: No Public Live SDR covers tuned band (e.g. 1090 MHz) */}
+            {showNoCoverageHint && (
+              <div
+                data-testid="no-coverage-hint"
+                className="pointer-events-auto inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-crimson/80 bg-paper/95 text-crimson text-[10px] font-mono-num shadow-sm backdrop-blur-sm"
+              >
+                <span>No live public SDR covers {formatFrequency(tunedFreqHz, 2)} —</span>
+                <button
+                  type="button"
+                  onClick={handleStartSynth}
+                  className="px-1.5 py-px rounded bg-gold text-[var(--gold-fg)] font-bold hover:brightness-110"
+                >
+                  Preview Synth Test
+                </button>
+              </div>
+            )}
+
+            {/* Connected SDR Out-Of-Range quick auto-switch */}
+            {!showNoCoverageHint && outOfReceiverRange && (
+              <div className="pointer-events-auto inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-crimson/80 bg-crimson-bg/95 text-crimson text-[10px] font-mono-num shadow-sm">
+                <span>
+                  Out of RX range ({formatFrequency(effectiveRxMinHz, 0)}–
+                  {formatFrequency(effectiveRxMaxHz, 0)})
+                </span>
+                <button
+                  type="button"
+                  onClick={handleAutoConnectBest}
+                  className="px-1.5 py-px rounded bg-gold text-[var(--gold-fg)] font-bold hover:brightness-110"
+                >
+                  Auto-Switch SDR
+                </button>
+              </div>
+            )}
+
+            {/* Auto-Switch / Peak-Snap Toast Notice */}
+            {autoConnectNotice && (
+              <div
+                data-testid="rf-toast-notice"
+                className="pointer-events-auto inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-gold/80 bg-paper/95 text-gold text-[10px] font-mono-num shadow-sm backdrop-blur-sm"
+              >
+                <span>{autoConnectNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setAutoConnectNotice(null)}
+                  className="text-muted hover:text-ink"
+                  title="Dismiss"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 1-Click Standby Mission Cards Overlay (visible ONLY when disconnected) */}
+        {streamState === 'disconnected' && (
+          <div
+            data-testid="mission-cards"
+            className={`absolute inset-0 z-10 flex flex-col items-center justify-center px-3 pb-2.5 overflow-y-auto bg-desk/75 backdrop-blur-[1px] ${
+              hasFloatingHud ? 'pt-9' : 'pt-2.5'
+            }`}
+          >
+            <div className="w-full max-w-[920px] space-y-2">
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-[10px] font-bold uppercase tracking-widest text-gold font-mono-num">
+                  Launch Live RF Mission
+                </span>
+                <button
+                  type="button"
+                  onClick={handleStartSynth}
+                  className="inline-flex items-center gap-1 text-[10px] font-mono-num text-gc-slate hover:text-gold transition-colors"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  Offline Synth Test
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                {/* Mission 1: Auto-Tune Nearest Live Radio */}
+                <button
+                  type="button"
+                  data-testid="mission-card-nearest"
+                  onClick={handleMissionNearest}
+                  className="group text-left rounded border border-rule bg-paper/95 hover:border-gold hover:bg-paper-alt p-2.5 transition-all flex flex-col justify-between gap-1.5 shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center justify-center w-6 h-6 rounded bg-forest-bg border border-forest/60 text-forest shrink-0">
+                      <Radio className="w-3.5 h-3.5" />
+                    </span>
+                    <span className="text-[9px] font-mono-num text-forest uppercase font-semibold">
+                      Auto-Peak
+                    </span>
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-bold text-ink group-hover:text-gold leading-snug">
+                      Auto-Tune Nearest Live Radio
+                    </div>
+                    <div className="text-[10px] text-gc-slate leading-tight mt-0.5">
+                      Connects nearest drop-free SDR &amp; locks strongest live signal
+                    </div>
+                  </div>
+                </button>
+
+                {/* Mission 2: Military Air & HFGCS Watch */}
+                <button
+                  type="button"
+                  data-testid="mission-card-military"
+                  onClick={handleMissionMilitary}
+                  className="group text-left rounded border border-rule bg-paper/95 hover:border-gold hover:bg-paper-alt p-2.5 transition-all flex flex-col justify-between gap-1.5 shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center justify-center w-6 h-6 rounded bg-crimson-bg border border-crimson/60 text-crimson shrink-0">
+                      <Shield className="w-3.5 h-3.5" />
+                    </span>
+                    <span className="text-[9px] font-mono-num text-crimson uppercase font-semibold">
+                      Mil Ops + Decode
+                    </span>
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-bold text-ink group-hover:text-gold leading-snug">
+                      Military Air &amp; HFGCS Watch
+                    </div>
+                    <div className="text-[10px] text-gc-slate leading-tight mt-0.5">
+                      {milMissionLabel} + Military Map + Live Decode
+                    </div>
+                  </div>
+                </button>
+
+                {/* Mission 3: Live World Shortwave -> English */}
+                <button
+                  type="button"
+                  data-testid="mission-card-shortwave"
+                  onClick={handleMissionShortwave}
+                  className="group text-left rounded border border-rule bg-paper/95 hover:border-gold hover:bg-paper-alt p-2.5 transition-all flex flex-col justify-between gap-1.5 shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center justify-center w-6 h-6 rounded bg-paper-alt border border-gold/60 text-gold shrink-0">
+                      <Globe className="w-3.5 h-3.5" />
+                    </span>
+                    <span className="text-[9px] font-mono-num text-gold uppercase font-semibold">
+                      ON AIR → EN
+                    </span>
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-bold text-ink group-hover:text-gold leading-snug">
+                      Live World Shortwave → English
+                    </div>
+                    <div className="text-[10px] text-gc-slate leading-tight mt-0.5 truncate">
+                      {bestLiveBroadcast
+                        ? `${bestLiveBroadcast.station} · ${bestLiveBroadcast.freq_khz.toFixed(0)} kHz`
+                        : 'Live ON AIR broadcast + Auto EN Captions'}
+                    </div>
+                  </div>
+                </button>
+
+                {/* Mission 4: Jupiter & 40–60 MHz Wideband */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  data-testid="mission-card-wideband"
+                  onClick={() => handleMissionWideband()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleMissionWideband();
+                    }
+                  }}
+                  className="group cursor-pointer text-left rounded border border-rule bg-paper/95 hover:border-gold hover:bg-paper-alt p-2.5 transition-all flex flex-col justify-between gap-1.5 shadow-sm"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="inline-flex items-center justify-center w-6 h-6 rounded bg-paper-alt border border-gold/60 text-gold shrink-0">
+                      <Satellite className="w-3.5 h-3.5" />
+                    </span>
+                    <div
+                      className="inline-flex rounded border border-rule overflow-hidden bg-desk text-[9px] font-mono-num"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setWidebandMissionFreqHz(20_100_000)}
+                        className={`px-1.5 py-px transition-colors ${
+                          widebandMissionFreqHz === 20_100_000
+                            ? 'bg-gold text-[var(--gold-fg)] font-bold'
+                            : 'text-muted hover:text-ink'
+                        }`}
+                      >
+                        20.1M
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setWidebandMissionFreqHz(40_000_000)}
+                        className={`px-1.5 py-px transition-colors ${
+                          widebandMissionFreqHz === 40_000_000
+                            ? 'bg-gold text-[var(--gold-fg)] font-bold'
+                            : 'text-muted hover:text-ink'
+                        }`}
+                      >
+                        40M
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-bold text-ink group-hover:text-gold leading-snug">
+                      Jupiter &amp; 40–60 MHz Wideband
+                    </div>
+                    <div className="text-[10px] text-gc-slate leading-tight mt-0.5">
+                      Nearest 0–61 MHz Web-888 · {formatFrequency(widebandMissionFreqHz, 1)} AM
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

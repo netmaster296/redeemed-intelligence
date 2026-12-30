@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo } from 'react';
-import { Radio, Satellite, Sparkles, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ChevronDown, ChevronUp, Radio, Satellite, Sparkles, X } from 'lucide-react';
 import { useIntelStore } from '../../store/useIntelStore';
 import {
   classifyBandFromHz,
@@ -88,8 +88,8 @@ export const FullSpectrumBar: React.FC = () => {
   const tunedFreqHz = useIntelStore((s) => s.tunedFreqHz);
   const bandFilter = useIntelStore((s) => s.bandFilter);
   const setBandFilter = useIntelStore((s) => s.setBandFilter);
-  const setTunedFreq = useIntelStore((s) => s.setTunedFreq);
-  const setDemodMode = useIntelStore((s) => s.setDemodMode);
+  const smartTuneOrAutoHop = useIntelStore((s) => s.smartTuneOrAutoHop);
+  const [expanded, setExpanded] = useState<boolean>(false);
 
   useEffect(() => {
     if (!spectrumBands) {
@@ -142,28 +142,31 @@ export const FullSpectrumBar: React.FC = () => {
     const nextFilter = bandFilter === band.code ? null : band.code;
     setBandFilter(nextFilter);
 
-    // Jump frequency into clicked band if current VFO is outside it
+    // Jump frequency into clicked band if current VFO is outside it (auto-hopping SDR if out-of-band)
     if (tunedFreqHz < band.freq_min_hz || tunedFreqHz > band.freq_max_hz) {
       const jump = DEFAULT_BAND_JUMP_HZ[band.code];
       if (jump) {
-        setTunedFreq(jump.hz);
-        setDemodMode(jump.mode);
+        smartTuneOrAutoHop(jump.hz, jump.mode, undefined, { reason: `${band.code} Band` });
       } else {
-        setTunedFreq(Math.round(Math.sqrt(band.freq_min_hz * band.freq_max_hz)));
+        smartTuneOrAutoHop(
+          Math.round(Math.sqrt(band.freq_min_hz * band.freq_max_hz)),
+          undefined,
+          undefined,
+          { reason: `${band.code} Band` },
+        );
       }
     }
   };
 
   const handlePillClick = (pill: QuickAllocationPill) => {
-    setTunedFreq(pill.freqHz);
-    setDemodMode(pill.mode);
+    smartTuneOrAutoHop(pill.freqHz, pill.mode, undefined, { reason: pill.label });
     setBandFilter(pill.band);
   };
 
   return (
     <div className="shrink-0 border-b border-rule bg-paper select-none">
-      {/* Row 1: Full 3 Hz – 300 GHz Logarithmic ITU Band Strip */}
-      <div className="flex items-center gap-1.5 px-2 pt-1 pb-0.5">
+      {/* Row 1: Compact 3 Hz – 300 GHz Logarithmic ITU Band Strip (1-row default) */}
+      <div className="flex items-center gap-1.5 px-2 py-0.5">
         <div className="flex items-center gap-1 shrink-0 pr-1 border-r border-rule">
           <span className="text-[10px] font-semibold tracking-wider uppercase text-gold font-mono-num">
             EM 3Hz–300GHz
@@ -214,7 +217,7 @@ export const FullSpectrumBar: React.FC = () => {
                   type="button"
                   title={tooltip}
                   onClick={() => handleBandClick(band)}
-                  className={`relative flex flex-col items-center justify-center py-0.5 px-0.5 text-center transition-colors ${
+                  className={`relative flex items-center justify-center gap-1 py-0.5 px-0.5 text-center transition-colors ${
                     isFiltered
                       ? 'bg-paper-alt ring-1 ring-inset ring-gold'
                       : isTunedBand
@@ -252,7 +255,7 @@ export const FullSpectrumBar: React.FC = () => {
                     </span>
                   </div>
 
-                  <span className="text-[8px] leading-tight text-muted font-mono-num truncate max-w-full">
+                  <span className="hidden lg:inline text-[8px] leading-none text-muted font-mono-num mt-0.5">
                     {compactBoundLabel(band.freq_min_hz)}
                   </span>
                 </button>
@@ -270,59 +273,85 @@ export const FullSpectrumBar: React.FC = () => {
           </div>
         </div>
 
-        {/* Coverage Legend */}
-        <div className="hidden xl:flex items-center gap-2 shrink-0 pl-1 border-l border-rule text-[9px] font-mono-num text-muted">
-          <span className="inline-flex items-center gap-1 text-forest">
-            <Radio className="w-2.5 h-2.5" />
-            LIVE
-          </span>
-          <span className="inline-flex items-center gap-1 text-[var(--satnogs,#a78bfa)]">
-            <Satellite className="w-2.5 h-2.5" />
-            SAT
-          </span>
-          <span className="inline-flex items-center gap-1 text-gold">
-            <Sparkles className="w-2.5 h-2.5" />
-            {formatFrequency(tunedFreqHz, 2)}
-          </span>
+        {/* Coverage Legend + Expand Sub-Allocations Toggle */}
+        <div className="flex items-center gap-1.5 shrink-0 pl-1 border-l border-rule text-[9px] font-mono-num text-muted">
+          <div className="hidden 2xl:flex items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-forest">
+              <Radio className="w-2.5 h-2.5" />
+              LIVE
+            </span>
+            <span className="inline-flex items-center gap-1 text-[var(--satnogs,#a78bfa)]">
+              <Satellite className="w-2.5 h-2.5" />
+              SAT
+            </span>
+            <span className="inline-flex items-center gap-1 text-gold">
+              <Sparkles className="w-2.5 h-2.5" />
+              {formatFrequency(tunedFreqHz, 2)}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            data-testid="expand-bands-btn"
+            onClick={() => setExpanded((v) => !v)}
+            className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[9px] font-mono-num transition-colors ${
+              expanded
+                ? 'border-gold bg-gold text-[var(--gold-fg)] font-semibold'
+                : 'border-rule bg-desk text-gc-slate hover:border-gold hover:text-gold'
+            }`}
+            title={
+              expanded
+                ? 'Collapse quick allocation pills to save vertical space'
+                : 'Expand quick sub-allocation band pills (VLF Subs, MW, 40m, Airband, NOAA, ADS-B, QO-100...)'
+            }
+          >
+            {expanded ? 'Hide Bands' : 'Expand Bands'}
+            {expanded ? <ChevronUp className="w-2.5 h-2.5" /> : <ChevronDown className="w-2.5 h-2.5" />}
+          </button>
         </div>
       </div>
 
-      {/* Row 2: Key Sub-Allocation Quick-Jump Pills */}
-      <div className="flex items-center gap-1 px-2 pb-1 overflow-x-auto">
-        <span className="text-[9px] uppercase tracking-wider text-muted font-mono-num shrink-0 mr-0.5">
-          Alloc:
-        </span>
-        {QUICK_ALLOCATION_PILLS.map((pill) => {
-          const isNear =
-            Math.abs(tunedFreqHz - pill.freqHz) <= Math.max(5_000, pill.freqHz * 0.005);
-          const cov = bandCoverage[pill.band];
-          const isLiveBand = (cov?.streamable ?? 0) > 0;
-          return (
-            <button
-              key={pill.id}
-              type="button"
-              title={pill.hint}
-              onClick={() => handlePillClick(pill)}
-              className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono-num transition-colors ${
-                isNear
-                  ? 'border-gold bg-gold text-[var(--gold-fg)] font-semibold'
-                  : 'border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold'
-              }`}
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
+      {/* Row 2 (Collapsible): Key Sub-Allocation Quick-Jump Pills */}
+      {expanded && (
+        <div
+          data-testid="spectrum-alloc-pills"
+          className="flex items-center gap-1 px-2 pb-1 pt-0.5 overflow-x-auto border-t border-rule/60"
+        >
+          <span className="text-[9px] uppercase tracking-wider text-muted font-mono-num shrink-0 mr-0.5">
+            Alloc:
+          </span>
+          {QUICK_ALLOCATION_PILLS.map((pill) => {
+            const isNear =
+              Math.abs(tunedFreqHz - pill.freqHz) <= Math.max(5_000, pill.freqHz * 0.005);
+            const cov = bandCoverage[pill.band];
+            const isLiveBand = (cov?.streamable ?? 0) > 0;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                title={pill.hint}
+                onClick={() => handlePillClick(pill)}
+                className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono-num transition-colors ${
                   isNear
-                    ? 'bg-[var(--gold-fg)]'
-                    : isLiveBand
-                      ? 'bg-forest'
-                      : 'bg-muted/60'
+                    ? 'border-gold bg-gold text-[var(--gold-fg)] font-semibold'
+                    : 'border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold'
                 }`}
-              />
-              {pill.label}
-            </button>
-          );
-        })}
-      </div>
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    isNear
+                      ? 'bg-[var(--gold-fg)]'
+                      : isLiveBand
+                        ? 'bg-forest'
+                        : 'bg-muted/60'
+                  }`}
+                />
+                {pill.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

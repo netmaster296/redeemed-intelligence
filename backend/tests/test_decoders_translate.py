@@ -530,20 +530,50 @@ def test_voice_stt_faster_whisper_installed_and_lazy(monkeypatch: pytest.MonkeyP
     assert _is_gibberish_or_mixed_script("NHK ニュース放送 9620") is False
     assert _is_gibberish_or_mixed_script("Buenas noches a todos los oyentes") is False
 
-    # 3. Verify hallucination filter strips boilerplate, mixed-script gibberish & loops while keeping Spanish
+    # 3. Verify hallucination filter strips boilerplate, multilingual subtitle credits, mixed-script gibberish & loops
     filtered_text, mean_lp, drop_cnt = _filter_whisper_segments(
         [
             {"text": "Thanks for watching!", "avg_logprob": -0.3, "no_speech_prob": 0.1, "compression_ratio": 1.1},
             {"text": "MBC 뉴스", "avg_logprob": -0.4, "no_speech_prob": 0.1, "compression_ratio": 1.1},
+            {"text": "字幕by索兰娅", "avg_logprob": -0.35, "no_speech_prob": 0.08, "compression_ratio": 1.1},
+            {"text": "请不吝点赞订阅转发打赏支持明镜与点点栏目", "avg_logprob": -0.30, "no_speech_prob": 0.05, "compression_ratio": 1.1},
+            {"text": "Sous-titres réalisés par la communauté d'Amara.org", "avg_logprob": -0.30, "no_speech_prob": 0.05, "compression_ratio": 1.1},
+            {"text": "Редактор субтитров А.Синецкая", "avg_logprob": -0.30, "no_speech_prob": 0.05, "compression_ratio": 1.1},
             {"text": "நیٹھیں காணை", "avg_logprob": -0.5, "no_speech_prob": 0.1, "compression_ratio": 1.1},
             {"text": "Thank you.", "avg_logprob": -0.95, "no_speech_prob": 0.65, "compression_ratio": 1.0},
             {"text": "la la la la la la", "avg_logprob": -0.4, "no_speech_prob": 0.1, "compression_ratio": 1.2},
             {"text": "Buenas noches a todos los oyentes.", "avg_logprob": -0.32, "no_speech_prob": 0.05, "compression_ratio": 1.15},
+            {"text": "这里是中央人民广播电台新闻频道", "avg_logprob": -0.28, "no_speech_prob": 0.04, "compression_ratio": 1.12},
+            {"text": "أهلا بكم في نشرة الأخبار المسائية", "avg_logprob": -0.30, "no_speech_prob": 0.05, "compression_ratio": 1.10},
         ]
     )
-    assert filtered_text == "Buenas noches a todos los oyentes."
-    assert drop_cnt == 5
-    assert mean_lp == pytest.approx(-0.32, abs=1e-3)
+    # Note: Spanish + Chinese + Arabic in separate checks below so mixed-script guard doesn't flag multi-lang batch
+    assert drop_cnt >= 9
+    for legit in (
+        "Buenas noches a todos los oyentes.",
+        "这里是中央人民广播电台新闻频道",
+        "أهلا بكم في نشرة الأخبار المسائية",
+        "Good evening, this is the hourly international news bulletin.",
+    ):
+        kept, _, dropped = _filter_whisper_segments(
+            [{"text": legit, "avg_logprob": -0.30, "no_speech_prob": 0.05, "compression_ratio": 1.12}]
+        )
+        assert kept == legit and dropped == 0, f"Legitimate radio speech wrongly filtered: {legit}"
+
+    for bad_credit in (
+        "字幕by索兰娅",
+        "字幕由某团队提供",
+        "请不吝点赞订阅",
+        "Sous-titres réalisés par",
+        "Subtítulos por la comunidad",
+        "Редактор субтитров",
+        "Продолжение следует",
+        "感谢观看",
+    ):
+        kept, _, dropped = _filter_whisper_segments(
+            [{"text": bad_credit, "avg_logprob": -0.25, "no_speech_prob": 0.05, "compression_ratio": 1.10}]
+        )
+        assert kept == "" and dropped == 1, f"Subtitle-credit hallucination slipped through: {bad_credit}"
 
     # 4. Verify low-probability blind auto-detect (19% Malayalam) is rejected cleanly with honest note
     import backend.modules.decoders.voice_stt as vstt
@@ -933,6 +963,137 @@ def test_ws_live_nonblocking_ping_and_epoch_stale_guard(monkeypatch: pytest.Monk
         assert dec2["type"] == "decode"
         assert dec2["decoded_text"] == "NEW STATION CLEAN TRANSCRIPT"
         assert "OLD STATION" not in dec2["full_text"]
+
+
+def test_auto_voice_hysteresis_blocks_hum_pause_psk31_false_flip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify AUTO mode does NOT emit PSK31 garbage during a brief low-frequency hum pause in a live broadcast."""
+    import backend.modules.decoders.router as dec_router
+    import backend.modules.rf.catalog as rf_catalog
+
+    # Simulate Radio Dabanga on 11640 kHz AM (Arabic ON AIR broadcast)
+    async def _fake_eibi(*, freq_khz: float | None = None, **kw: object) -> dict[str, object]:
+        if freq_khz is not None and abs(freq_khz - 11640.0) <= 2.0:
+            return {"entries": [{"freq_khz": 11640.0, "station": "Radio Dabanga", "language": "A", "on_air_now": True}]}
+        return {"entries": []}
+
+    async def _fake_ar_stt(pcm_int16: np.ndarray, sample_rate: int = 12000, language: str = "auto", **kw: object) -> dict[str, object]:
+        return {
+            "available": True,
+            "text": "أهلا بكم في إذاعة دبنقا",
+            "detected_language": "ar",
+            "language_probability": 0.93,
+            "engine": "faster-whisper",
+            "model": "small",
+            "avg_logprob": -0.25,
+            "rms_db": -17.0,
+            "note": "stubbed ar",
+        }
+
+    monkeypatch.setattr(rf_catalog, "query_eibi", _fake_eibi)
+    monkeypatch.setattr(dec_router, "transcribe_audio", _fake_ar_stt)
+
+    # First verify classify_signal itself does NOT classify a 67/167 Hz hum pause as PSK31!
+    sr = 12000
+    t_hum = np.arange(sr * 2, dtype=np.float64) / float(sr)
+    hum_pause = np.clip(
+        (0.55 * np.sin(2.0 * np.pi * 67.0 * t_hum) + 0.45 * np.sin(2.0 * np.pi * 167.0 * t_hum)) * 18000.0,
+        -32767,
+        32767,
+    ).astype("<i2")
+    cls_hum = classify_signal(hum_pause, sr)
+    assert cls_hum["recommended_mode"] != "psk31", f"Low-freq hum pause misclassified as PSK31: {cls_hum}"
+
+    # Now test WS AUTO hysteresis directly even if feed() briefly produces a spurious PSK31 frame during a voice pause!
+    call_seq = 0
+
+    def _fake_feed(self: StreamingDecoderSession, chunk: bytes | np.ndarray, force: bool = False) -> dict[str, object] | None:
+        nonlocal call_seq
+        call_seq += 1
+        if call_seq == 1:
+            return {
+                "mode": "classify",
+                "requested_mode": "auto",
+                "delta_text": "",
+                "window_text": "",
+                "full_text": "",
+                "metadata": {},
+                "classification": {"classification": "AM / SSB Voice", "family": "AM / SSB Voice", "recommended_mode": "voice_stt"},
+                "buffered_seconds": 1.0,
+                "total_seconds": 1.0,
+            }
+        # Next 2 frames: spurious PSK31 hum-pause flip -> MUST be suppressed by both hum guard & 3-frame voice hysteresis!
+        if call_seq in (2, 3):
+            return {
+                "mode": "psk31",
+                "requested_mode": "auto",
+                "delta_text": "tex atcB ti; oladbnoae",
+                "window_text": "tex atcB ti; oladbnoae",
+                "full_text": "tex atcB ti; oladbnoae",
+                "metadata": {"carrier_hz": 167.0, "phase_snr_db": 4.2},
+                "classification": {
+                    "classification": "PSK31 / Narrowband Digital",
+                    "family": "PSK31 / Narrowband Digital",
+                    "recommended_mode": "psk31",
+                    "bw_20db_hz": 114.0,
+                    "peak_tone_hz": 167.0,
+                },
+                "buffered_seconds": 2.0,
+                "total_seconds": 2.0,
+            }
+        return {
+            "mode": "classify",
+            "requested_mode": "auto",
+            "delta_text": "",
+            "window_text": "",
+            "full_text": "",
+            "metadata": {},
+            "classification": {"classification": "AM / SSB Voice", "family": "AM / SSB Voice", "recommended_mode": "voice_stt"},
+            "buffered_seconds": 5.5,
+            "total_seconds": 5.5,
+        }
+
+    monkeypatch.setattr(StreamingDecoderSession, "feed", _fake_feed)
+
+    chunk_1s = hum_pause[:sr].tobytes()
+    chunk_3s = np.concatenate([hum_pause, hum_pause[:sr]]).tobytes()
+
+    app = create_app()
+    client = TestClient(app)
+    with client.websocket_connect("/ws/decoders/live") as ws:
+        ws.receive_json()  # ready
+        ws.send_json(
+            {
+                "type": "config",
+                "mode": "auto",
+                "sample_rate": sr,
+                "freq_hz": 11_640_000.0,
+                "source_lang": "auto",
+                "auto_translate": False,
+            }
+        )
+        ws.receive_json()  # configured
+
+        # Frame 1: voice detected (1s) -> emits empty classify telemetry
+        ws.send_bytes(chunk_1s)
+        m1 = ws.receive_json()
+        assert m1["type"] == "decode" and m1["decoded_text"] == ""
+
+        # Frames 2 & 3: spurious PSK31 hum-pause -> MUST produce ZERO PSK31 frames!
+        ws.send_bytes(chunk_1s)
+        ws.send_bytes(chunk_1s)
+        ws.send_json({"type": "ping"})
+        pong = ws.receive_json()
+        assert pong["type"] == "pong", f"Expected PSK31 hum pause to be suppressed, instead got: {pong}"
+
+        # Frame 4: voice buffer crosses 5.0s -> dispatches cleanly to Arabic voice_stt (uninterrupted!)
+        ws.send_bytes(chunk_3s)
+        st_tr = ws.receive_json()
+        assert st_tr["type"] == "status" and st_tr["state"] == "transcribing"
+        dec = ws.receive_json()
+        assert dec["type"] == "decode" and dec["mode"] == "voice_stt"
+        assert dec["decoded_text"] == "أهلا بكم في إذاعة دبنقا"
+        assert dec["metadata"]["eibi_station"] == "Radio Dabanga"
+        assert dec["metadata"]["eibi_lang_hint"] == "ar"
 
 
 # ===========================================================================

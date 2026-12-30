@@ -19,6 +19,15 @@ export type BaseMapStyle = 'dark' | 'satellite' | 'topo' | 'light';
 
 export type AppTheme = 'dark' | 'cyan' | 'light';
 
+export type MapPresetId = 'rf' | 'military' | 'maritime' | 'space';
+
+export interface SmartTuneResult {
+  switched: boolean;
+  receiverName?: string;
+  noCoverage?: boolean;
+  reason?: string;
+}
+
 export type OsintAircraftMode = 'mil' | 'area' | 'ladd' | 'pia' | 'emergency';
 
 export type OsintEventCategory = 'all' | 'military' | 'thermal' | 'seismic';

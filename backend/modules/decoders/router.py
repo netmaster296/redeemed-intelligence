@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import struct
+import time
 import uuid
 import wave
 from datetime import datetime
@@ -1061,6 +1062,40 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
     stt_task: asyncio.Task[None] | None = None
     background_tasks: set[asyncio.Task[None]] = set()
     pending_flush = False
+    # AUTO voice hysteresis state (prevents brief voice-pause hum from falsely flipping into PSK31/CW)
+    last_voice_mono: float = 0.0
+    auto_nonvoice_streak: int = 0
+    cached_eibi_freq: float | None = None
+    cached_eibi_hint: dict[str, Any] = {"lang": None, "station": None, "eibi_code": None, "freq_khz": None, "unanimous": False}
+
+    async def _get_cached_eibi_hint(eff_freq: float | None) -> dict[str, Any]:
+        nonlocal cached_eibi_freq, cached_eibi_hint
+        if eff_freq is None:
+            return {"lang": None, "station": None, "eibi_code": None, "freq_khz": None, "unanimous": False}
+        if cached_eibi_freq is not None and abs(cached_eibi_freq - eff_freq) < 250.0:
+            return cached_eibi_hint
+        hint = await resolve_eibi_language_hint(eff_freq)
+        cached_eibi_freq = eff_freq
+        cached_eibi_hint = hint
+        return hint
+
+    def _is_confident_auto_digital(mode_name: str, delta: str, meta: dict[str, Any], cls: dict[str, Any]) -> bool:
+        """Require genuine digital signal confidence before breaking out of an active AUTO voice lock."""
+        if mode_name == "afsk1200":
+            return int(meta.get("crc_valid_count") or 0) >= 1
+        if mode_name == "psk31":
+            carrier = float(meta.get("carrier_hz") or cls.get("peak_tone_hz") or 0.0)
+            phase_snr = float(meta.get("phase_snr_db") or 0.0)
+            return carrier >= 500.0 and phase_snr >= 8.0 and len(delta.strip()) >= 2
+        if mode_name == "cw":
+            return float(meta.get("snr_db") or 0.0) >= 12.0 and int(meta.get("elements") or 0) >= 4 and len(delta.strip()) >= 2
+        if mode_name in ("rtty", "navtex"):
+            return float(meta.get("snr_db") or 0.0) >= 12.0 and len(delta.strip()) >= 3
+        if mode_name == "dtmf":
+            return int(meta.get("count") or 0) >= 2
+        if mode_name == "ctcss":
+            return bool(meta.get("detected")) and float(meta.get("snr_db") or 0.0) >= 14.0
+        return False
 
     async def _safe_send(payload: dict[str, Any]) -> bool:
         nonlocal ws_closed
@@ -1363,7 +1398,7 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
         task.add_done_callback(background_tasks.discard)
 
     async def _process_pcm(chunk_bytes: bytes, force: bool = False) -> None:
-        nonlocal stt_buf, stt_samples
+        nonlocal stt_buf, stt_samples, last_voice_mono, auto_nonvoice_streak
         n_b = len(chunk_bytes) - (len(chunk_bytes) % 2)
         chunk_arr = np.frombuffer(chunk_bytes[:n_b], dtype="<i2").copy() if n_b > 0 else np.empty(0, dtype="<i2")
 
@@ -1406,6 +1441,8 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
             and update.get("mode") == "classify"
             and cls_info.get("recommended_mode") == "voice_stt"
         ):
+            last_voice_mono = time.monotonic()
+            auto_nonvoice_streak = 0
             min_auto_voice = int(round(session.sample_rate * (0.8 if force else auto_voice_window_s)))
             if stt_samples >= min_auto_voice:
                 if stt_task is not None and not stt_task.done():
@@ -1442,8 +1479,45 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
                 )
             return
 
-        # Non-voice digital mode detected in AUTO -> clear stale voice buffer
+        # AUTO voice hysteresis & low-freq hum PSK31 guard:
+        # Never flip a live AM/SSB voice broadcast into PSK31/CW garbage during a brief speech pause!
         if session.mode == "auto" and update.get("mode") not in ("classify", "voice_stt"):
+            upd_mode = str(update.get("mode") or "")
+            upd_meta = update.get("metadata") or {}
+            eff_freq = _resolve_effective_freq_hz(ws_freq_hz)
+            eibi_h = await _get_cached_eibi_hint(eff_freq)
+            if cur_epoch != epoch or ws_closed:
+                return
+            eibi_speech_active = bool(eibi_h.get("lang"))
+            in_voice_lock = eibi_speech_active or (
+                last_voice_mono > 0.0 and (time.monotonic() - last_voice_mono) <= 20.0
+            )
+            occ_bw = float(cls_info.get("bw_20db_hz") or cls_info.get("bandwidth_hz") or 0.0)
+            peak_hz = float(cls_info.get("peak_tone_hz") or 0.0)
+            carrier_hz = float(upd_meta.get("carrier_hz") or peak_hz)
+
+            # Never emit PSK31 garbage on low-frequency broadcast/AC hum (<500 Hz, narrow <150 Hz BW)
+            if upd_mode == "psk31" and (
+                (occ_bw < 150.0 and min(carrier_hz, peak_hz) < 500.0)
+                or (in_voice_lock and min(carrier_hz, peak_hz) < 500.0)
+            ):
+                auto_nonvoice_streak = 0
+                return
+
+            if in_voice_lock:
+                confident = _is_confident_auto_digital(upd_mode, str(update.get("delta_text") or ""), upd_meta, cls_info)
+                if confident:
+                    auto_nonvoice_streak += 1
+                else:
+                    auto_nonvoice_streak = 0
+                if auto_nonvoice_streak < 3:
+                    # Stay in voice mode across brief pauses without wiping rolling voice buffer or emitting garbage!
+                    return
+                # 3 consecutive high-confidence digital frames -> genuinely switched to digital signal!
+                last_voice_mono = 0.0
+                auto_nonvoice_streak = 0
+
+            # Confirmed non-voice digital mode in AUTO -> clear stale voice buffer
             stt_buf = []
             stt_samples = 0
 
@@ -1549,6 +1623,10 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
                 stt_full_text = ""
                 sticky_lang = None
                 sticky_empty_streak = 0
+                last_voice_mono = 0.0
+                auto_nonvoice_streak = 0
+                cached_eibi_freq = None
+                cached_eibi_hint = {"lang": None, "station": None, "eibi_code": None, "freq_khz": None, "unanimous": False}
                 telemetry.record_decoder_event(
                     session_id,
                     mode=session.mode,
@@ -1588,6 +1666,10 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
                 stt_full_text = ""
                 sticky_lang = None
                 sticky_empty_streak = 0
+                last_voice_mono = 0.0
+                auto_nonvoice_streak = 0
+                cached_eibi_freq = None
+                cached_eibi_hint = {"lang": None, "station": None, "eibi_code": None, "freq_khz": None, "unanimous": False}
                 telemetry.record_decoder_event(
                     session_id,
                     mode=session.mode,

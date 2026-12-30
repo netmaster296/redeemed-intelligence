@@ -5,6 +5,7 @@ import { DomainBlueprintBanner } from './components/layout/DomainBlueprintBanner
 import { DomainRail } from './components/layout/DomainRail';
 import { LayerControl } from './components/map/LayerControl';
 import { TacticalMap } from './components/map/TacticalMap';
+import { HelpModal } from './components/modals/HelpModal';
 import { InterceptLogModal } from './components/modals/InterceptLogModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { FullSpectrumBar, SignalIntelPanel, SpectrumAnalyzer } from './modules/rf';
@@ -164,6 +165,40 @@ export function App() {
 
     const timer = window.setInterval(sendHeartbeat, 2_000);
     return () => window.clearInterval(timer);
+  }, []);
+
+  // Global Help (?) & Escape modal shortcuts (strictly ignored when typing in inputs)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const inEditable =
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        Boolean(target?.isContentEditable);
+
+      if (e.key === 'Escape') {
+        const st = useIntelStore.getState();
+        if (st.helpOpen) {
+          st.setHelpOpen(false);
+        } else if (st.settingsOpen) {
+          st.setSettingsOpen(false);
+        } else if (st.interceptLogOpen) {
+          st.setInterceptLogOpen(false);
+        }
+        return;
+      }
+
+      if (inEditable || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === '?') {
+        e.preventDefault();
+        const st = useIntelStore.getState();
+        st.setHelpOpen(!st.helpOpen);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   // Smooth drag-resize handler for Split View horizontal divider
@@ -349,6 +384,7 @@ export function App() {
       {/* Modals */}
       <SettingsModal />
       <InterceptLogModal />
+      <HelpModal />
     </div>
   );
 }
