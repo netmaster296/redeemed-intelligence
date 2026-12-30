@@ -2,6 +2,8 @@
 
 **Local-first, multi-domain Open-Source Intelligence (OSINT) & Full-Spectrum RF SIGINT Command Center.**
 
+> **Strictly Open-Source Intelligence (OSINT) — Research & Educational Use Only.** All data ingested, decoded, or displayed by Redeemed Intelligence comes strictly from publicly accessible broadcasts, public telemetry feeds, volunteer public web-SDRs, and official public government/intergovernmental releases. This software is strictly receive-only, performs zero decryption of encrypted communications, and exists solely for lawful research, education, and open-source situational awareness. See [`LEGAL.md`](LEGAL.md) for full OSINT boundaries, RF/jurisdictional compliance notices, and upstream provider attributions.
+
 Built on **Python 3.13 / FastAPI / SQLite** and **React / TypeScript / MapLibre GL JS / Three.js**, Redeemed Intelligence fuses **969+ live global SDR receivers** (including wideband **Web-888 0–64 MHz** and VHF-capable nodes), a **16-mode pure-DSP radio & acoustic decoder suite** (including ISS SSTV PD90–PD240, NOAA APT weather imagery, adaptive auto-tune RTTY, and BLDC Drone Motor acoustic detection), **live offline Whisper speech-to-text with EiBi language hinting & 58-language translation**, **3D terrain / extruded buildings / airport runways / Three.js 3D aircraft & ship models**, **zero-key in-app 360° Street View**, **live multi-domain tactical map overlays**, and **9 live official geolocated public intelligence feeds** — all running locally with zero required API keys and zero telemetry sent to third-party SaaS platforms.
 
 ---
@@ -188,8 +190,7 @@ Optional backend environment variables:
 
 ---
 
-## License
+## Legal Notice & License
 
-Redeemed Intelligence is licensed under the **Project Redemption Strong-Copyleft License (PR-SCL v1.0, Network-Copyleft, Anti-Capture Edition)**.
-
-See the full license text in [LICENSE](LICENSE).
+- **OSINT Scope & Research-Only Compliance Policy:** See [`LEGAL.md`](LEGAL.md) for full documentation of public-only data sources, strictly receive-only / non-decryption boundaries, jurisdictional radio monitoring compliance notices, upstream feed attributions, and contributor rules.
+- **License:** Redeemed Intelligence is licensed under the **Project Redemption Strong-Copyleft License (PR-SCL v1.0, Network-Copyleft, Anti-Capture Edition)**. See the full license text in [`LICENSE`](LICENSE).
