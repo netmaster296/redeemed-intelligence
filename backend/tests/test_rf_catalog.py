@@ -97,7 +97,7 @@ def test_spectrum_db_full_3hz_to_300ghz_coverage():
         assert band is not None, f"No ITU band returned for {freq_hz} Hz"
         assert band["code"] == expected_band
 
-    # Verify critical OSINT & Radio Astronomy sub-allocation hits
+    # Verify critical OSINT, Radio Astronomy, Satellite Imagery & Counter-UAS sub-allocation hits
     assert any("UVB-76" in a["name"] for a in classify_frequency(4_625_000.0)["allocations"])
     assert any("HFGCS" in a["name"] for a in classify_frequency(11_175_000.0)["allocations"])
     assert any("NAVTEX" in a["name"] for a in classify_frequency(518_000.0)["allocations"])
@@ -106,6 +106,14 @@ def test_spectrum_db_full_3hz_to_300ghz_coverage():
     assert any("Radio Astronomy" in a["name"] for a in classify_frequency(38_000_000.0)["allocations"])
     assert any("Solar Type II" in a["name"] for a in classify_frequency(40_000_000.0)["allocations"])
     assert any("6-Meter" in a["name"] for a in classify_frequency(50_110_000.0)["allocations"])
+    assert any("NOAA APT" in a["name"] for a in classify_frequency(137_620_000.0)["allocations"])
+    assert any("ISS ARISS SSTV" in a["name"] and "PD120" in a["name"] for a in classify_frequency(145_800_000.0)["allocations"])
+    assert any("UAS" in a["name"] and "433 MHz" in a["name"] for a in classify_frequency(433_920_000.0)["allocations"])
+    assert any("UAS" in a["name"] and "868 MHz" in a["name"] for a in classify_frequency(868_300_000.0)["allocations"])
+    assert any("UAS" in a["name"] and "915 MHz" in a["name"] for a in classify_frequency(915_000_000.0)["allocations"])
+    assert any("UAS" in a["name"] and "1.2/1.3 GHz" in a["name"] for a in classify_frequency(1_280_000_000.0)["allocations"])
+    assert any("UAS" in a["name"] and "Remote ID" in a["name"] for a in classify_frequency(2_440_000_000.0)["allocations"])
+    assert any("UAS" in a["name"] and "5.8 GHz" in a["name"] for a in classify_frequency(5_800_000_000.0)["allocations"])
     assert any("ADS-B" in a["name"] for a in classify_frequency(1_090_000_000.0)["allocations"])
     assert any("Hydrogen" in a["name"] for a in classify_frequency(1_420_405_751.0)["allocations"])
     assert any("QO-100" in a["name"] for a in classify_frequency(10_489_750_000.0)["allocations"])
@@ -460,6 +468,20 @@ def test_fastapi_rf_router_end_to_end():
             assert any("Jupiter" in a["name"] for a in jup40_json["allocations"])
             assert len(jup40_json["nearest_receivers"]) > 0
             assert jup40_json["nearest_receivers"][0]["in_band"] is True
+
+            # Counter-UAS / Drone RF bands + ISS ARISS SSTV + NOAA APT via HTTP /api/rf/spectrum/identify
+            for freq_hz, keyword in [
+                (915_000_000, "UAS"),
+                (2_440_000_000, "Remote ID"),
+                (5_800_000_000, "FPV"),
+                (145_800_000, "ISS ARISS SSTV"),
+                (137_620_000, "NOAA APT"),
+            ]:
+                resp = await client.get(f"/api/rf/spectrum/identify?freq_hz={freq_hz}")
+                assert resp.status_code == 200
+                assert any(keyword in a["name"] for a in resp.json()["allocations"]), (
+                    f"Expected {keyword!r} in allocations for {freq_hz} Hz"
+                )
 
             rx40 = await client.get("/api/rf/receivers?freq_hz=40000000&online_only=true&streamable_only=true")
             assert rx40.status_code == 200

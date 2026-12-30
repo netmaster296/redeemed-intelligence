@@ -4,6 +4,7 @@ Exports:
   - `decoders_router` (`prefix="/api"`):
       - `GET  /api/decoders/modes`
       - `POST /api/decoders/decode`
+      - `POST /api/decoders/decode-file`
       - `POST /api/decoders/test-signal`
       - `POST /api/translate`
       - `POST /api/translate/batch`
@@ -28,8 +29,9 @@ from datetime import datetime
 from typing import Any
 
 import numpy as np
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
+from scipy.io import wavfile as sp_wavfile
 
 from backend.core.telemetry import telemetry
 
@@ -61,7 +63,7 @@ class DecodeRequest(BaseModel):
         default="auto",
         description=(
             "Decoder mode: auto, classify, cw, rtty, navtex, psk31, afsk1200, dtmf, ctcss, "
-            "ale, wefax, sstv, time_signal, wspr_ft8, voice_stt."
+            "ale, wefax, sstv, noaa_apt, drone_acoustic, time_signal, wspr_ft8, voice_stt."
         ),
     )
     params: dict[str, Any] = Field(default_factory=dict)
@@ -78,7 +80,7 @@ class TestSignalRequest(BaseModel):
         default="cw",
         description=(
             "Modulation mode to synthesize & decode: cw, rtty, navtex, psk31, afsk1200, "
-            "dtmf, ctcss, ale, wefax, sstv, time_signal, wspr_ft8."
+            "dtmf, ctcss, ale, wefax, sstv, noaa_apt, drone_acoustic, time_signal, wspr_ft8."
         ),
     )
     text: str | None = Field(default=None, max_length=256)
@@ -145,6 +147,74 @@ def _decode_audio_b64(audio_b64: str, fallback_sr: int) -> tuple[np.ndarray, int
     n_bytes = len(raw) - (len(raw) % 2)
     pcm = np.frombuffer(raw[:n_bytes], dtype="<i2").copy()
     return pcm, int(fallback_sr)
+
+
+def _decode_wav_bytes_to_float32(raw: bytes) -> tuple[np.ndarray, int]:
+    """Decode 8/16/24/32-bit PCM or IEEE float mono/stereo RIFF WAV bytes into mono float32 [-1, 1]."""
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file must be a valid RIFF WAV audio file (.wav).",
+        )
+
+    try:
+        sr, data = sp_wavfile.read(io.BytesIO(raw))
+        arr = np.asarray(data)
+        if arr.ndim > 1:
+            arr = arr.astype(np.float64).mean(axis=1)
+        if arr.dtype == np.uint8:
+            f32 = ((arr.astype(np.float32) - 128.0) / 128.0).astype(np.float32)
+        elif arr.dtype == np.int16:
+            f32 = (arr.astype(np.float32) / 32768.0).astype(np.float32)
+        elif arr.dtype == np.int32:
+            f32 = (arr.astype(np.float32) / 2147483648.0).astype(np.float32)
+        elif np.issubdtype(arr.dtype, np.floating):
+            f32 = arr.astype(np.float32)
+            pk = float(np.max(np.abs(f32))) if f32.size else 0.0
+            if pk > 1.0:
+                f32 = f32 / pk
+        else:
+            f32 = arr.astype(np.float32)
+        if f32.size < 16 or int(sr) < 4000:
+            raise ValueError("WAV audio is too short or has unsupported sample rate")
+        return np.clip(f32, -1.0, 1.0), int(sr)
+    except HTTPException:
+        raise
+    except Exception:
+        # Fallback via stdlib `wave` for non-standard 24-bit PCM chunks
+        try:
+            with wave.open(io.BytesIO(raw), "rb") as wf:
+                sr = wf.getframerate()
+                n_ch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                frames = wf.readframes(wf.getnframes())
+            if sw == 1:
+                arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+            elif sw == 2:
+                arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+            elif sw == 3:
+                b = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3)
+                vals = (
+                    b[:, 0].astype(np.int32)
+                    | (b[:, 1].astype(np.int32) << 8)
+                    | (b[:, 2].astype(np.int32) << 16)
+                )
+                vals = np.where(vals >= 0x800000, vals - 0x1000000, vals)
+                arr = vals.astype(np.float32) / 8388608.0
+            elif sw == 4:
+                arr = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
+            else:
+                raise ValueError(f"Unsupported WAV sample width: {sw * 8}-bit")
+            if n_ch > 1:
+                arr = arr.reshape(-1, n_ch).mean(axis=1).astype(np.float32)
+            if arr.size < 16 or int(sr) < 4000:
+                raise ValueError("WAV audio is too short or has unsupported sample rate")
+            return np.clip(arr, -1.0, 1.0), int(sr)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Failed to parse WAV audio file: {exc}",
+            ) from exc
 
 
 # ===========================================================================
@@ -290,12 +360,47 @@ BUILTIN_DECODER_MODES: list[dict[str, Any]] = [
         "realtime_supported": True,
         "outputs_image": True,
         "description": (
-            "VIS header detector (Martin M1 VIS 44, Scottie S1 VIS 60, Robot 36 VIS 8) + 1200 Hz "
-            "sync tracking + 1500–2300 Hz FM RGB/YCbCr scanline decoder -> full color PNG (`image_b64`)."
+            "Auto VIS header detector supporting ISS/CubeSat PD120 (VIS 95, 640x496), PD180 (VIS 96), "
+            "PD240 (VIS 97), PD90 (VIS 99), Martin M1/M2 (VIS 44/40), Scottie S1/S2 (VIS 60/56) & "
+            "Robot 36 (VIS 8) with 1200 Hz sync tracking, slant PPM correction & progressive live scanline PNGs."
         ),
-        "typical_bands": "HF SSTV (14.230, 7.171 MHz), ISS Downlink (145.800 MHz FM PD120/Martin)",
-        "default_params": {"sstv_mode": "martin_m1", "width": 320},
+        "typical_bands": "ISS ARISS Downlink (145.800 MHz FM PD120), HF SSTV (14.230, 7.171 MHz USB)",
+        "default_params": {"sstv_mode": "auto", "slant_ppm": 0.0},
         "default_test_text": DEFAULT_TEST_TEXTS["sstv"],
+        "test_signal_supported": True,
+    },
+    {
+        "id": "noaa_apt",
+        "name": "NOAA APT (Weather Sat)",
+        "category": "Weather Satellite Image",
+        "tier": "builtin_dsp",
+        "realtime_supported": True,
+        "outputs_image": True,
+        "description": (
+            "NOAA 15/18/19 APT (137.1–137.9 MHz) 2400 Hz AM subcarrier Hilbert envelope demodulator "
+            "-> 4160 px/s dual-channel resampler -> official 1040 Hz Sync A / 832 Hz Sync B scanline "
+            "alignment -> grayscale or false-color thermal Earth PNG (`image_b64`)."
+        ),
+        "typical_bands": "NOAA-15 (137.620 MHz), NOAA-18 (137.9125 MHz), NOAA-19 (137.100 MHz Wide FM)",
+        "default_params": {"false_color": False},
+        "default_test_text": DEFAULT_TEST_TEXTS["noaa_apt"],
+        "test_signal_supported": True,
+    },
+    {
+        "id": "drone_acoustic",
+        "name": "Drone Motor (Acoustic)",
+        "category": "Counter-UAS Acoustic",
+        "tier": "builtin_dsp",
+        "realtime_supported": True,
+        "outputs_image": False,
+        "description": (
+            "High-resolution Welch FFT multi-rotor blade-pass harmonic comb detector (75–520 Hz BPF, "
+            "up to 8 harmonics, motor detune spread, RPM estimation & UAV class) with explicit 50/60 Hz "
+            "AC mains hum, single-tone & noise rejection — works live on browser Mic, SDR audio & WAV uploads."
+        ),
+        "typical_bands": "Acoustic 50–4200 Hz (Live Browser Mic, SDR Audio, WAV Pass Recordings)",
+        "default_params": {"drone_profile": "consumer_quad"},
+        "default_test_text": DEFAULT_TEST_TEXTS["drone_acoustic"],
         "test_signal_supported": True,
     },
     {
@@ -463,14 +568,14 @@ PROTOCOL_REFERENCE_MATRIX: list[dict[str, Any]] = [
         "tool_or_note": "Decoded live inside Redeemed Intelligence into grayscale PNG charts (`decode_wefax`).",
     },
     {
-        "protocol": "SSTV (Martin M1 / Scottie S1 / Robot 36)",
+        "protocol": "SSTV (PD120 / PD180 / PD240 / PD90 / Martin / Scottie / Robot 36)",
         "modulation": "FM Subcarrier (1500–2300 Hz) + 1200 Hz Sync + VIS",
         "tier": "builtin_dsp",
         "tier_label": "Live Built-In DSP (Image)",
         "realtime_supported": True,
         "encrypted": False,
-        "typical_bands": "14.230 MHz HF SSTV, 145.800 MHz ISS Downlink",
-        "tool_or_note": "Decoded live inside Redeemed Intelligence into full-color RGB PNGs (`decode_sstv`).",
+        "typical_bands": "145.800 MHz ISS ARISS Downlink (PD120), 14.230 MHz HF SSTV",
+        "tool_or_note": "Decoded live (progressive streaming + WAV upload) inside Redeemed Intelligence into full-color RGB PNGs (`decode_sstv`).",
     },
     {
         "protocol": "CHU / DCF77 / WWV Atomic Time Signals",
@@ -507,13 +612,23 @@ PROTOCOL_REFERENCE_MATRIX: list[dict[str, Any]] = [
     },
     {
         "protocol": "NOAA APT / LRPT Weather Satellites",
-        "modulation": "AM 2400 Hz Subcarrier on 38 kHz Wide FM / QPSK",
-        "tier": "iq_external",
-        "tier_label": "Wideband IQ / Image Decoder",
-        "realtime_supported": False,
+        "modulation": "AM 2400 Hz Subcarrier (4160 px/s, Sync A 1040 Hz / Sync B 832 Hz)",
+        "tier": "builtin_dsp",
+        "tier_label": "Live Built-In DSP (Image)",
+        "realtime_supported": True,
         "encrypted": False,
-        "typical_bands": "137.1–137.9 MHz VHF Satellite Downlink",
-        "tool_or_note": "Requires ~40 kHz FM/IQ bandwidth — use `SatDump` or `noaa-apt`.",
+        "typical_bands": "137.100 / 137.620 / 137.9125 MHz VHF Weather Satellites",
+        "tool_or_note": "Live AM 2400 Hz subcarrier decoder (`decode_noaa_apt`); works on wide-FM audio streams & uploaded satellite WAV recordings.",
+    },
+    {
+        "protocol": "UAV / Drone Motor Acoustic Harmonics",
+        "modulation": "Multi-Rotor Blade-Pass Harmonic Comb (75–520 Hz BPF + Motor Spread)",
+        "tier": "builtin_dsp",
+        "tier_label": "Live Built-In DSP (Counter-UAS)",
+        "realtime_supported": True,
+        "encrypted": False,
+        "typical_bands": "50–4200 Hz Acoustic (Live Browser Mic, SDR Audio, WAV Recordings)",
+        "tool_or_note": "Decoded live inside Redeemed Intelligence (`decode_drone_acoustic`) with 50/60 Hz AC mains hum & single-tone rejection.",
     },
     {
         "protocol": "ADS-B 1090ES",
@@ -861,7 +976,7 @@ async def api_decode_audio(payload: DecodeRequest) -> dict[str, Any]:
     if (
         payload.auto_translate
         and decoded_text.strip()
-        and resolved_mode not in ("classify", "ctcss", "dtmf", "wefax", "sstv", "time_signal", "wspr_ft8")
+        and resolved_mode not in ("classify", "ctcss", "dtmf", "wefax", "sstv", "noaa_apt", "drone_acoustic", "time_signal", "wspr_ft8")
     ):
         tr_src = detected_lang or _resolve_explicit_lang(payload.params, payload.source_lang)
         # Skip redundant web translate if detected language already matches target_lang
@@ -921,6 +1036,86 @@ async def api_decode_audio(payload: DecodeRequest) -> dict[str, Any]:
     }
 
 
+@decoders_router.post("/decoders/decode-file")
+async def api_decode_file(
+    file: UploadFile = File(...),
+    mode: str = Form("sstv"),
+    params_json: str | None = Form(None),
+) -> dict[str, Any]:
+    """Decode an uploaded satellite/radio WAV file (8/16/24/32-bit PCM or float, mono/stereo) into PNG or text."""
+    max_bytes = 64 * 1024 * 1024  # 64 MB cap (handles full 5-min 48 kHz satellite passes)
+    raw = await file.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Uploaded WAV file exceeds 64 MB limit.",
+        )
+
+    params: dict[str, Any] = {}
+    if params_json and params_json.strip():
+        try:
+            parsed = json.loads(params_json)
+            if not isinstance(parsed, dict):
+                raise ValueError("params_json must decode to a JSON object")
+            params = parsed
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid params_json: {exc}",
+            ) from exc
+
+    pcm_f32, sr = await asyncio.to_thread(_decode_wav_bytes_to_float32, raw)
+    req_mode = (mode or "sstv").strip().lower()
+    if req_mode == "stt":
+        req_mode = "voice_stt"
+
+    image_b64: str | None = None
+    image_mime: str | None = None
+    image_width: int | None = None
+    image_height: int | None = None
+
+    if req_mode == "voice_stt":
+        pcm_i16 = np.clip(np.round(pcm_f32 * 32767.0), -32767, 32767).astype("<i2")
+        classification = await asyncio.to_thread(classify_signal, pcm_i16[: min(pcm_i16.size, sr * 4)], sr)
+        stt_res = await transcribe_audio(
+            pcm_i16,
+            sample_rate=sr,
+            language=str(params.get("language") or "auto"),
+            model=(str(params.get("model") or "").strip() or None),
+        )
+        resolved_mode = "voice_stt"
+        decoded_text = stt_res.get("text") or ""
+        metadata: dict[str, Any] = stt_res
+    else:
+        try:
+            res = await asyncio.to_thread(decode_audio, pcm_f32, sr, req_mode, params)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        resolved_mode = res["mode"]
+        decoded_text = res["decoded_text"]
+        metadata = res["metadata"]
+        classification = res["classification"]
+        image_b64 = res.get("image_b64")
+        image_mime = res.get("image_mime")
+        image_width = res.get("image_width")
+        image_height = res.get("image_height")
+
+    return {
+        "mode": resolved_mode,
+        "requested_mode": req_mode,
+        "filename": file.filename or "upload.wav",
+        "sample_rate": sr,
+        "duration_s": round(pcm_f32.size / float(sr), 3),
+        "decoded_text": decoded_text,
+        "image_b64": image_b64,
+        "image_mime": image_mime,
+        "image_width": image_width,
+        "image_height": image_height,
+        "metadata": metadata,
+        "classification": classification,
+    }
+
+
 @decoders_router.post("/decoders/test-signal")
 async def api_test_signal(payload: TestSignalRequest) -> dict[str, Any]:
     """Synthesize a real modulated PCM test waveform, demodulate it live, and return proof + audio/image."""
@@ -951,6 +1146,14 @@ async def api_test_signal(payload: TestSignalRequest) -> dict[str, Any]:
         exact_match = bool(res.get("image_b64")) and bool(meta.get("phasing_locked")) and int(meta.get("line_count") or 0) >= 16
     elif res["mode"] == "sstv":
         exact_match = bool(res.get("image_b64")) and bool(meta.get("vis_parity_ok")) and int(meta.get("height") or 0) >= 12
+    elif res["mode"] == "noaa_apt":
+        exact_match = bool(res.get("image_b64")) and bool(meta.get("sync_a_locked")) and int(meta.get("height") or 0) >= 12
+    elif res["mode"] == "drone_acoustic":
+        exact_match = (
+            bool(meta.get("detected"))
+            and meta.get("alert_level") == "DETECTED"
+            and int(meta.get("harmonics_count") or 0) >= 4
+        )
     elif res["mode"] == "time_signal":
         exact_match = bool(meta.get("detected"))
     elif res["mode"] == "wspr_ft8":
@@ -1528,7 +1731,7 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
         tr_text = None
         det_lang = None
         tr_prov = None
-        if delta and update.get("mode") not in ("classify", "ctcss", "dtmf", "wefax", "sstv", "time_signal", "wspr_ft8"):
+        if delta and update.get("mode") not in ("classify", "ctcss", "dtmf", "wefax", "sstv", "noaa_apt", "drone_acoustic", "time_signal", "wspr_ft8"):
             tr_text, det_lang, tr_prov = await _maybe_translate(delta)
             if cur_epoch != epoch or ws_closed:
                 return
@@ -1553,7 +1756,7 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
                     delta
                     or (
                         update.get("window_text", "")
-                        if update.get("mode") in ("classify", "ctcss", "wefax", "sstv", "time_signal", "wspr_ft8")
+                        if update.get("mode") in ("classify", "ctcss", "wefax", "sstv", "noaa_apt", "drone_acoustic", "time_signal", "wspr_ft8")
                         else ""
                     )
                 ),
@@ -1589,7 +1792,7 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
                 await _safe_send({"type": "error", "message": "Invalid JSON control frame"})
                 continue
 
-            mtype = str(msg.get("type") or "").strip().lower()
+            mtype = str(msg.get("type") or msg.get("cmd") or "").strip().lower()
             if mtype == "config":
                 epoch += 1
                 _cancel_active_stt()

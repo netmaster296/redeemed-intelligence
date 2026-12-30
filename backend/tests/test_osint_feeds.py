@@ -392,3 +392,179 @@ def test_dynamic_aircraft_atc_four_real_scenarios(client: TestClient) -> None:
     assert nat["best_live_action"]["kind"] == "hf_atc"
     assert nat["best_live_action"]["mode"] == "usb"
 
+
+def test_streetview_panoramax_parsing_and_360_detection() -> None:
+    """Verify Panoramax STAC parsing extracts view:azimuth, EXIF fallback, fov_deg, and 360° flag accurately."""
+    from backend.modules.osint.streetview import parse_panoramax_feature
+
+    pano_360 = {
+        "id": "ef1eafc8-329",
+        "type": "Feature",
+        "geometry": {"type": "Point", "coordinates": [2.3522, 48.8566]},
+        "providers": [{"name": "Lejun", "roles": ["producer"]}],
+        "assets": {
+            "hd": {"href": "https://example.org/hd.jpg"},
+            "sd": {"href": "https://example.org/sd.jpg"},
+            "thumb": {"href": "https://example.org/thumb.jpg"},
+        },
+        "properties": {
+            "view:azimuth": 102.4,
+            "license": "CC-BY-SA-4.0",
+            "datetime": "2025-12-02T15:00:50Z",
+            "pers:interior_orientation": {
+                "camera_manufacturer": "GoPro",
+                "camera_model": "MAX2",
+                "field_of_view": 360,
+                "sensor_array_dimensions": [7680, 3840],
+            },
+            "exif": {"Xmp.GPano.ProjectionType": "equirectangular"},
+        },
+    }
+    parsed = parse_panoramax_feature(pano_360, 48.8566, 2.3522)
+    assert parsed is not None
+    assert parsed["id"] == "panoramax:ef1eafc8-329"
+    assert parsed["provider"] == "panoramax"
+    assert parsed["is_360"] is True
+    assert parsed["fov_deg"] == 360.0
+    assert parsed["heading_deg"] == 102.4
+    assert parsed["image_url"] == "https://example.org/hd.jpg"
+    assert parsed["thumb_url"] == "https://example.org/thumb.jpg"
+    assert "Lejun" in parsed["attribution"] and "CC-BY-SA-4.0" in parsed["attribution"]
+
+    # Flat photo with EXIF rational GPSImgDirection fallback (not 360°)
+    flat_feat = {
+        "id": "flat-001",
+        "geometry": {"type": "Point", "coordinates": [-74.006, 40.7128]},
+        "assets": {"sd": {"href": "https://example.org/flat_sd.jpg"}},
+        "properties": {
+            "pers:interior_orientation": {"sensor_array_dimensions": [4000, 3000]},
+            "exif": {"Exif.GPSInfo.GPSImgDirection": "365/2"},
+        },
+    }
+    parsed_flat = parse_panoramax_feature(flat_feat, 40.7128, -74.006)
+    assert parsed_flat is not None
+    assert parsed_flat["is_360"] is False
+    assert parsed_flat["heading_deg"] == 182.5
+    assert parsed_flat["image_url"] == "https://example.org/flat_sd.jpg"
+
+    # Wide 20:9 smartphone photo with explicit fov_deg=27 must NOT be misclassified as 360°
+    wide_phone = {
+        "id": "phone-wide-001",
+        "geometry": {"type": "Point", "coordinates": [-74.0054, 40.7123]},
+        "assets": {"hd": {"href": "https://example.org/phone_hd.jpg"}},
+        "properties": {
+            "view:azimuth": 0.0,
+            "pers:interior_orientation": {
+                "field_of_view": 27.0,
+                "sensor_array_dimensions": [4000, 1800],
+            },
+        },
+    }
+    parsed_phone = parse_panoramax_feature(wide_phone, 40.7128, -74.006)
+    assert parsed_phone is not None
+    assert parsed_phone["is_360"] is False
+    assert parsed_phone["fov_deg"] == 27.0
+
+
+def test_streetview_wikimedia_non_photo_filter_and_external_links() -> None:
+    """Verify strict Wikimedia photo filter rejects SVGs/maps/logos/seals and external_links build cleanly."""
+    from backend.modules.osint.streetview import (
+        build_external_links,
+        is_valid_wikimedia_photo,
+        parse_wikimedia_page,
+    )
+
+    assert is_valid_wikimedia_photo("File:City_Hall_NYC.jpg", "image/jpeg") is True
+    assert is_valid_wikimedia_photo("File:Maple_Street_View.webp", "image/webp") is True
+    assert is_valid_wikimedia_photo("File:Manhattan_Map.jpg", "image/jpeg") is False
+    assert is_valid_wikimedia_photo("File:Flag_of_New_York.svg", "image/svg+xml") is False
+    assert is_valid_wikimedia_photo("File:Agency_Logo_2025.jpg", "image/jpeg") is False
+    assert is_valid_wikimedia_photo("File:City_Coat_of_Arms.jpg", "image/jpeg") is False
+    assert is_valid_wikimedia_photo("File:Subway_Diagram.png", "image/png") is False
+    assert is_valid_wikimedia_photo("File:Locator_chart.jpg", "image/jpeg") is False
+
+    # Verify HTML stripping on attribution and File: cleaning
+    good_page = {
+        "pageid": 12345,
+        "title": "File:Brooklyn_Bridge_Walkway.jpg",
+        "coordinates": [{"lat": 40.7061, "lon": -73.9969}],
+        "imageinfo": [
+            {
+                "mime": "image/jpeg",
+                "thumburl": "https://thumb.wikimedia.org/bridge_1280.jpg",
+                "url": "https://upload.wikimedia.org/bridge.jpg",
+                "extmetadata": {
+                    "Artist": {"value": '<a href="//commons.wikimedia.org/wiki/User:Test">Jane Doe</a>'},
+                    "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                    "DateTimeOriginal": {"value": "2024-06-15"},
+                },
+            }
+        ],
+    }
+    p = parse_wikimedia_page(good_page, 40.7128, -74.006)
+    assert p is not None
+    assert p["title"] == "Brooklyn Bridge Walkway"
+    assert "<a" not in p["attribution"] and "Jane Doe" in p["attribution"]
+    assert p["is_360"] is False
+
+    links = build_external_links(40.7128, -74.006, 90.0)
+    assert "viewpoint=40.7128,-74.006" in links["google_street_view"]
+    assert "heading=90" in links["google_street_view"]
+    assert "mapillary.com/app/" in links["mapillary"]
+    assert "api.panoramax.xyz" in links["panoramax"]
+    assert "openstreetmap.org" in links["osm"]
+
+
+def test_live_streetview_endpoint_paris_and_cache(client: TestClient) -> None:
+    """Verify live HTTP GET /api/osint/streetview returns real Panoramax 360° + Wikimedia photos & caches cleanly."""
+    r = client.get(
+        "/api/osint/streetview",
+        params={"lat": 48.8566, "lon": 2.3522, "heading": 90, "radius_m": 1500, "limit": 12, "force_refresh": "true"},
+    )
+    assert r.status_code == 200
+    data = r.json()
+    assert data["lat"] == 48.8566
+    assert data["lon"] == 2.3522
+    assert data["heading_deg"] == 90.0
+    assert data["radius_m"] == 1500
+    assert data["cached"] is False
+    assert data["sources"]["panoramax"] == "ok"
+    assert data["sources"]["wikimedia"] == "ok"
+    assert data["sources"]["mapillary"] in ("no_token", "ok")
+    assert data["total"] == len(data["photos"])
+    assert data["total"] > 0, "Expected real live Panoramax / Wikimedia photos in central Paris"
+    assert "google_street_view" in data["external_links"]
+    assert "panoramax" in data["external_links"]
+
+    for photo in data["photos"]:
+        _assert_valid_lon_lat(photo["lon"], photo["lat"])
+        assert photo["provider"] in ("panoramax", "wikimedia", "mapillary")
+        assert isinstance(photo["distance_m"], (int, float)) and photo["distance_m"] >= 0.0
+        assert isinstance(photo["is_360"], bool)
+        assert photo["image_url"].startswith("http")
+        assert photo["thumb_url"].startswith("http")
+        assert isinstance(photo["title"], str) and len(photo["title"]) > 0
+
+    # Repeat call within 5 min should hit in-memory TTL cache
+    r_cached = client.get(
+        "/api/osint/streetview",
+        params={"lat": 48.8566, "lon": 2.3522, "heading": 180, "radius_m": 1500, "limit": 12},
+    )
+    assert r_cached.status_code == 200
+    cd = r_cached.json()
+    assert cd["cached"] is True
+    assert cd["heading_deg"] == 180.0
+    assert "heading=180" in cd["external_links"]["google_street_view"]
+
+    # Near Zurich Airport (cached from ATC test above) -> populates nearest_airport with elevation_ft
+    r_zrh = client.get(
+        "/api/osint/streetview",
+        params={"lat": 47.4581, "lon": 8.5481, "radius_m": 1500, "limit": 6},
+    )
+    assert r_zrh.status_code == 200
+    zdata = r_zrh.json()
+    assert zdata["nearest_airport"] is not None
+    assert zdata["nearest_airport"]["icao"] == "LSZH"
+    assert isinstance(zdata["nearest_airport"]["elevation_ft"], int)
+
+

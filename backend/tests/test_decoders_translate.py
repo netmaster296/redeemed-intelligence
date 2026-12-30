@@ -44,6 +44,8 @@ from backend.main import create_app
 from backend.modules.decoders.advanced_decoders import (
     _SSTV_COLOR_BARS,
     decode_ale,
+    decode_drone_acoustic,
+    decode_noaa_apt,
     decode_png_bytes,
     decode_sstv,
     decode_time_signal,
@@ -52,7 +54,9 @@ from backend.modules.decoders.advanced_decoders import (
     encode_ale,
     encode_chu,
     encode_dcf77,
+    encode_drone_acoustic,
     encode_ft8_sync,
+    encode_noaa_apt,
     encode_sstv,
     encode_wefax,
     encode_wspr_sync,
@@ -488,6 +492,170 @@ def test_sstv_martin_scottie_robot_vis_and_rgb_color_bars() -> None:
     res_r36 = decode_sstv(pcm_r36, sample_rate=12000, width=320)
     assert res_r36["vis_code"] == 8 and res_r36["vis_parity_ok"] is True and res_r36["sstv_mode"] == "Robot 36"
     assert res_r36["image_b64"] is not None
+
+
+def test_satellite_sstv_pd_modes_progressive_streaming_and_noaa_apt() -> None:
+    """ISS PD120/PD180/PD90/PD240 VIS + RGB roundtrips, progressive StreamingDecoderSession & NOAA APT."""
+    # 1. ISS ARISS PD120 (VIS 95, 640x496 native) -> auto VIS decode + RGB color-bar accuracy
+    pcm_pd120, _ = encode_sstv("pd120", label="ISS ARISS PD120", sample_rate=12000, height=32, snr_db=22.0)
+    res_pd120 = decode_sstv(pcm_pd120, sample_rate=12000, sstv_mode="auto")
+    assert res_pd120["vis_code"] == 95, res_pd120
+    assert res_pd120["vis_parity_ok"] is True, res_pd120
+    assert res_pd120["sstv_mode"] == "PD120", res_pd120
+    assert res_pd120["width"] == 640 and res_pd120["height"] >= 30, res_pd120
+    assert res_pd120["lines_decoded"] == res_pd120["height"]
+    assert res_pd120["expected_lines"] == 496
+    assert res_pd120["progress_pct"] == pytest.approx((res_pd120["height"] / 496.0) * 100.0, abs=0.2)
+    assert res_pd120["recommended_params"] == {"sstv_mode": "pd120", "slant_ppm": 0.0}
+    assert res_pd120["image_b64"] is not None
+
+    rgb_120 = decode_png_bytes(base64.b64decode(res_pd120["image_b64"]))
+    assert rgb_120.shape == (res_pd120["height"], 640, 3)
+    bar_w = 640.0 / len(_SSTV_COLOR_BARS)
+    for idx, exp_rgb in enumerate(_SSTV_COLOR_BARS):
+        cx0 = int(round((idx + 0.25) * bar_w))
+        cx1 = int(round((idx + 0.75) * bar_w))
+        sample_rgb = np.median(rgb_120[2:18, cx0:cx1, :], axis=(0, 1))
+        err = float(np.max(np.abs(sample_rgb - np.array(exp_rgb, dtype=np.float64))))
+        assert err < 20.0, f"PD120 bar {idx} RGB mismatch: got {sample_rgb}, expected {exp_rgb}"
+
+    # Verify PD90 (VIS 99, 320px), PD240 (VIS 97, 640px) & slant_ppm correction
+    pcm_pd90, _ = encode_sstv("pd90", label="PD90 TEST", sample_rate=12000, height=12, slant_ppm=350.0)
+    res_pd90 = decode_sstv(pcm_pd90, sample_rate=12000, sstv_mode="auto", slant_ppm=350.0)
+    assert res_pd90["vis_code"] == 99 and res_pd90["vis_parity_ok"] is True
+    assert res_pd90["sstv_mode"] == "PD90" and res_pd90["width"] == 320 and res_pd90["height"] >= 10
+    assert res_pd90["slant_ppm"] == pytest.approx(350.0, abs=0.1)
+
+    pcm_pd240, _ = encode_sstv("pd240", label="PD240 TEST", sample_rate=12000, height=8)
+    res_pd240 = decode_sstv(pcm_pd240, sample_rate=12000, sstv_mode="auto")
+    assert res_pd240["vis_code"] == 97 and res_pd240["vis_parity_ok"] is True
+    assert res_pd240["sstv_mode"] == "PD240" and res_pd240["width"] == 640 and res_pd240["height"] >= 6
+
+    # Mid-transmission tune-in (VIS header stripped -> explicit sstv_mode="pd120" locks onto 1200 Hz sync!)
+    pcm_mid = pcm_pd120[int(1.2 * 12000) :]
+    res_mid = decode_sstv(pcm_mid, sample_rate=12000, sstv_mode="pd120")
+    assert res_mid["vis_code"] is None and res_mid["sstv_mode"] == "PD120"
+    assert res_mid["width"] == 640 and res_mid["height"] >= 20 and res_mid["image_b64"] is not None
+
+    # 2. PD180 (VIS 96) + Progressive StreamingDecoderSession (accumulates scanlines across multi-second chunks!)
+    pcm_pd180, _ = encode_sstv("pd180", label="ISS PD180 STREAM", sample_rate=12000, height=16)
+    sess = StreamingDecoderSession(
+        mode="sstv",
+        sample_rate=12000,
+        params={"sstv_mode": "auto"},
+    )
+    chunk_n = int(1.5 * 12000)  # 1.5s chunks (default progressive emit cadence is 2.5s)
+    prog_updates = []
+    for pos in range(0, pcm_pd180.size, chunk_n):
+        upd = sess.feed(pcm_pd180[pos : pos + chunk_n])
+        if upd is not None and upd.get("image_b64"):
+            prog_updates.append(upd)
+    flushed = sess.flush()
+    if flushed is not None and flushed.get("image_b64"):
+        prog_updates.append(flushed)
+
+    assert len(prog_updates) >= 2, f"Expected >=2 progressive SSTV PNG updates, got {len(prog_updates)}"
+    line_counts = [int(u["metadata"]["lines_decoded"]) for u in prog_updates]
+    assert line_counts[-1] > line_counts[0], f"Expected progressive scanline growth, got {line_counts}"
+    assert prog_updates[-1]["metadata"]["vis_code"] == 96
+    assert prog_updates[-1]["metadata"]["sstv_mode"] == "PD180"
+    assert prog_updates[-1]["image_width"] == 640
+    assert line_counts[-1] >= 14
+
+    # 3. NOAA APT 2400 Hz AM Subcarrier (Grayscale + False-Color Thermal + Sync A/B Lock + Correlation!)
+    pcm_apt, ref_apt = encode_noaa_apt("NOAA-19 APT", sample_rate=12000, height=32, snr_db=22.0)
+    res_apt = decode_noaa_apt(pcm_apt, sample_rate=12000, false_color=False)
+    assert res_apt["sync_a_locked"] is True, res_apt
+    assert res_apt["sync_a_score"] > 0.70, res_apt
+    assert res_apt["sync_b_score"] > 0.65, res_apt
+    assert res_apt["width"] == 2080 and res_apt["height"] >= 30, res_apt
+    assert res_apt["image_b64"] is not None
+
+    dec_apt_gray = decode_png_bytes(base64.b64decode(res_apt["image_b64"]))
+    assert dec_apt_gray.ndim == 2 and dec_apt_gray.shape[1] == 2080
+    h_cmp = min(dec_apt_gray.shape[0], ref_apt.shape[0])
+    # Compare Channel A Earth swath (cols 86..995) allowing +/- 4 px horizontal sync tolerance
+    ref_crop = ref_apt[:h_cmp, 96:985].astype(np.float64)
+    best_corr = -1.0
+    for dx in range(-4, 5):
+        cand_crop = np.roll(dec_apt_gray[:h_cmp], dx, axis=1)[:, 96:985].astype(np.float64)
+        corr = float(np.corrcoef(ref_crop.ravel(), cand_crop.ravel())[0, 1])
+        best_corr = max(best_corr, corr)
+    assert best_corr > 0.85, f"NOAA APT Channel A correlation too low: {best_corr:.3f}"
+
+    # Verify False-Color Thermal mode renders valid (H, 2080, 3) RGB PNG
+    res_apt_fc = decode_noaa_apt(pcm_apt, sample_rate=12000, false_color=True)
+    assert res_apt_fc["sync_a_locked"] is True and res_apt_fc["false_color"] is True
+    dec_apt_rgb = decode_png_bytes(base64.b64decode(res_apt_fc["image_b64"]))
+    assert dec_apt_rgb.ndim == 3 and dec_apt_rgb.shape[1] == 2080 and dec_apt_rgb.shape[2] == 3
+
+
+def test_drone_acoustic_detector_profiles_and_false_positive_rejection() -> None:
+    """Acoustic Drone Motor Detector locks all 4 UAV profiles (+/-8 Hz BPF) & rejects 50/60 Hz hum, pure tones, noise."""
+    expected_profiles = [
+        ("consumer_quad", 195.0, "Consumer Quad (DJI-class)"),
+        ("fpv_racer", 390.0, "High-RPM FPV Racer"),
+        ("heavy_hex", 118.0, "Heavy Lift / Hexacopter"),
+        ("micro_quad", 285.0, "Micro / Mini Quad"),
+    ]
+    for profile, exp_bpf, exp_class in expected_profiles:
+        # Clean & noisy (10 dB AWGN) proof
+        for snr in (None, 10.0):
+            pcm = encode_drone_acoustic(profile, duration_s=2.5, sample_rate=12000, snr_db=snr)
+            res = decode_drone_acoustic(pcm, sample_rate=12000)
+            assert res["detected"] is True, f"{profile} (snr={snr}) missed: {res}"
+            assert res["alert_level"] == "DETECTED", res
+            assert res["confidence"] >= 0.65, res
+            assert abs(float(res["bpf_hz"]) - exp_bpf) < 8.0, f"{profile} BPF drift: {res}"
+            assert res["drone_class"] == exp_class, res
+            assert res["harmonics_count"] >= 4, res
+            assert len(res["harmonics_hz"]) == res["harmonics_count"] == len(res["harmonics_snr_db"])
+            assert res["mains_hum_rejected"] is False
+            assert res["rpm_2blade"] == int(round(float(res["bpf_hz"]) * 30.0))
+            assert res["rpm_3blade"] == int(round(float(res["bpf_hz"]) * 20.0))
+            assert res["motor_spread_hz"] > 0.5, res
+            assert "[DRONE DETECTED" in res["text"]
+
+    sr = 12000
+    t = np.arange(sr * 2, dtype=np.float64) / float(sr)
+
+    # Negative 1a: 60 Hz AC mains hum (60 + 120 + 180 + 240 + 300 Hz) -> MUST reject as mains hum!
+    hum60 = (
+        1.0 * np.sin(2.0 * np.pi * 60.0 * t)
+        + 0.7 * np.sin(2.0 * np.pi * 120.0 * t)
+        + 0.5 * np.sin(2.0 * np.pi * 180.0 * t)
+        + 0.35 * np.sin(2.0 * np.pi * 240.0 * t)
+        + 0.25 * np.sin(2.0 * np.pi * 300.0 * t)
+    )
+    pcm_hum60 = np.clip((hum60 / np.max(np.abs(hum60))) * 22000.0, -32767, 32767).astype("<i2")
+    res_hum60 = decode_drone_acoustic(pcm_hum60, sample_rate=sr)
+    assert res_hum60["mains_hum_rejected"] is True, res_hum60
+    assert res_hum60["detected"] is False and res_hum60["alert_level"] == "NONE", res_hum60
+    assert res_hum60["drone_class"] == "No Drone Signature"
+
+    # Negative 1b: 50 Hz European AC mains hum (50 + 100 + 150 + 200 + 250 Hz) -> MUST reject!
+    hum50 = sum((1.0 / k) * np.sin(2.0 * np.pi * (50.0 * k) * t) for k in range(1, 6))
+    pcm_hum50 = np.clip((hum50 / np.max(np.abs(hum50))) * 22000.0, -32767, 32767).astype("<i2")
+    res_hum50 = decode_drone_acoustic(pcm_hum50, sample_rate=sr)
+    assert res_hum50["mains_hum_rejected"] is True and res_hum50["detected"] is False, res_hum50
+
+    # Negative 2: Pure single 220 Hz sine wave -> MUST reject!
+    pcm_sine = np.clip(np.sin(2.0 * np.pi * 220.0 * t) * 22000.0, -32767, 32767).astype("<i2")
+    res_sine = decode_drone_acoustic(pcm_sine, sample_rate=sr)
+    assert res_sine["detected"] is False and res_sine["alert_level"] == "NONE", res_sine
+
+    # Negative 3: Broadband white noise -> MUST reject!
+    rng = np.random.default_rng(404)
+    pcm_noise = np.clip(rng.normal(0.0, 0.25, sr * 2) * 32767.0, -32767, 32767).astype("<i2")
+    res_noise = decode_drone_acoustic(pcm_noise, sample_rate=sr)
+    assert res_noise["detected"] is False and res_noise["alert_level"] == "NONE", res_noise
+
+    # StreamingDecoderSession live mic/SDR window check
+    sess = StreamingDecoderSession(mode="drone_acoustic", sample_rate=sr)
+    pcm_stream = encode_drone_acoustic("consumer_quad", duration_s=2.0, sample_rate=sr, snr_db=14.0)
+    upd = sess.feed(pcm_stream, force=True)
+    assert upd is not None and upd["mode"] == "drone_acoustic"
+    assert upd["metadata"]["detected"] is True and upd["metadata"]["alert_level"] == "DETECTED"
 
 
 def test_time_signals_chu_dcf77_wwv_exact_recovery() -> None:
@@ -1332,17 +1500,23 @@ def test_fastapi_decoders_http_and_websocket_endpoints() -> None:
         "afsk1200",
         "wefax",
         "sstv",
+        "noaa_apt",
+        "drone_acoustic",
         "time_signal",
         "wspr_ft8",
         "dtmf",
         "ctcss",
         "voice_stt",
     } <= builtin_ids
+    noaa_matrix = next(p for p in modes_data["protocol_matrix"] if "NOAA APT" in p["protocol"])
+    assert noaa_matrix["tier"] == "builtin_dsp" and noaa_matrix["realtime_supported"] is True
+    drone_matrix = next(p for p in modes_data["protocol_matrix"] if "Drone Motor" in p["protocol"])
+    assert drone_matrix["tier"] == "builtin_dsp" and drone_matrix["realtime_supported"] is True
     matrix_protocols = " ".join(p["protocol"] for p in modes_data["protocol_matrix"])
-    for expected in ("ALE", "WEFAX", "SSTV", "CHU", "FT8", "WSPR", "HFDL", "STANAG 4285", "DMR", "P25", "TETRA", "ADS-B", "NOAA APT"):
+    for expected in ("ALE", "WEFAX", "SSTV", "PD120", "CHU", "FT8", "WSPR", "HFDL", "STANAG 4285", "DMR", "P25", "TETRA", "ADS-B", "NOAA APT", "Drone Motor"):
         assert expected in matrix_protocols
 
-    # POST /api/decoders/test-signal across ALL 12 synthesizable modes -> exact_match=True!
+    # POST /api/decoders/test-signal across ALL 14 synthesizable modes -> exact_match=True!
     for mode, expected_text in [
         ("cw", "CQ DE RINTEL K"),
         ("rtty", "RYRY REDEEMED TEST"),
@@ -1354,6 +1528,8 @@ def test_fastapi_decoders_http_and_websocket_endpoints() -> None:
         ("ale", "TO:RINTEL TIS:W1AW AMD:CHECK IN OK"),
         ("wefax", "REDEEMED WEFAX"),
         ("sstv", "REDEEMED SSTV"),
+        ("noaa_apt", "NOAA-19 APT"),
+        ("drone_acoustic", "consumer_quad"),
         ("time_signal", "CHU"),
         ("wspr_ft8", "FT8"),
     ]:
@@ -1362,12 +1538,72 @@ def test_fastapi_decoders_http_and_websocket_endpoints() -> None:
         body = r_ts.json()
         assert body["exact_match"] is True, f"Roundtrip failed for {mode}: {body}"
         assert len(body["audio_b64"]) > 64
-        if mode in ("wefax", "sstv"):
+        if mode in ("wefax", "sstv", "noaa_apt"):
             assert body["image_b64"] is not None and body["image_mime"] == "image/png"
             raw_png = base64.b64decode(body["image_b64"])
             assert raw_png.startswith(b"\x89PNG\r\n\x1a\n")
-        elif mode not in ("ctcss", "time_signal", "wspr_ft8"):
+        elif mode not in ("ctcss", "drone_acoustic", "time_signal", "wspr_ft8"):
             assert body["decoded_text"] == expected_text
+
+    # Dedicated ISS PD120 test-signal check & POST /api/decoders/decode-file WAV upload proof!
+    r_pd120_ts = client.post(
+        "/api/decoders/test-signal",
+        json={"mode": "sstv", "text": "ISS ARISS", "params": {"sstv_mode": "pd120", "height": 24}},
+    )
+    assert r_pd120_ts.status_code == 200, r_pd120_ts.text
+    pd120_body = r_pd120_ts.json()
+    assert pd120_body["exact_match"] is True
+    assert pd120_body["metadata"]["vis_code"] == 95
+    assert pd120_body["metadata"]["sstv_mode"] == "PD120"
+    assert pd120_body["image_width"] == 640
+
+    # Build a real 48 kHz stereo 16-bit WAV recording of ISS PD120 and upload via POST /api/decoders/decode-file
+    import io as _io
+    import wave as _wave
+
+    pcm_wav_mono, _ = encode_sstv("pd120", label="SATNOGS WAV", sample_rate=48000, height=20)
+    pcm_wav_stereo = np.column_stack((pcm_wav_mono, pcm_wav_mono)).astype("<i2")
+    wav_buf = _io.BytesIO()
+    with _wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(48000)
+        wf.writeframes(pcm_wav_stereo.tobytes())
+    r_up = client.post(
+        "/api/decoders/decode-file",
+        files={"file": ("iss_pd120_pass.wav", wav_buf.getvalue(), "audio/wav")},
+        data={"mode": "sstv", "params_json": '{"sstv_mode":"auto"}'},
+    )
+    assert r_up.status_code == 200, r_up.text
+    up_body = r_up.json()
+    assert up_body["mode"] == "sstv"
+    assert up_body["filename"] == "iss_pd120_pass.wav"
+    assert up_body["sample_rate"] == 48000
+    assert up_body["metadata"]["vis_code"] == 95
+    assert up_body["metadata"]["vis_parity_ok"] is True
+    assert up_body["metadata"]["sstv_mode"] == "PD120"
+    assert up_body["image_width"] == 640 and up_body["image_height"] >= 18
+    assert base64.b64decode(up_body["image_b64"]).startswith(b"\x89PNG\r\n\x1a\n")
+
+    # Upload an FPV Racer drone WAV via POST /api/decoders/decode-file (mode="drone_acoustic")
+    pcm_fpv = encode_drone_acoustic("fpv_racer", duration_s=2.0, sample_rate=16000, snr_db=14.0)
+    drone_wav = _io.BytesIO()
+    with _wave.open(drone_wav, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm_fpv.tobytes())
+    r_up_drone = client.post(
+        "/api/decoders/decode-file",
+        files={"file": ("fpv_hover.wav", drone_wav.getvalue(), "audio/wav")},
+        data={"mode": "drone_acoustic"},
+    )
+    assert r_up_drone.status_code == 200, r_up_drone.text
+    du = r_up_drone.json()
+    assert du["mode"] == "drone_acoustic"
+    assert du["metadata"]["detected"] is True and du["metadata"]["alert_level"] == "DETECTED"
+    assert du["metadata"]["drone_class"] == "High-RPM FPV Racer"
+    assert abs(float(du["metadata"]["bpf_hz"]) - 390.0) < 8.0
 
     # POST /api/decoders/decode with CW audio (Spanish) + live auto_translate -> English!
     pcm_es_cw = encode_cw("HOLA MUNDO", sample_rate=12000, tone_hz=700.0, wpm=20.0)

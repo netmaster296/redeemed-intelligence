@@ -22,6 +22,7 @@ import type {
   SdrReceiver,
   SpectrumBandsResponse,
   SpectrumIdentifyResponse,
+  StreetViewResponse,
   TranslationResponse,
 } from '../types/rf';
 
@@ -641,6 +642,27 @@ export const api = {
       `/osint/cables${toQuery(params ?? {})}`,
     );
     return extractFeatureCollection(raw);
+  },
+
+  async getStreetView(
+    lat: number,
+    lon: number,
+    heading?: number | null,
+    radiusM = 1500,
+    limit = 12,
+  ): Promise<StreetViewResponse> {
+    return requestJson<StreetViewResponse>(
+      `/osint/streetview${toQuery({
+        lat: Number(lat.toFixed(6)),
+        lon: Number(lon.toFixed(6)),
+        heading:
+          heading !== undefined && heading !== null && Number.isFinite(heading)
+            ? Math.round(((heading % 360) + 360) % 360)
+            : undefined,
+        radius_m: radiusM,
+        limit,
+      })}`,
+    );
   },
 
   // Public Intelligence Releases & Origin-to-Theater Arcs

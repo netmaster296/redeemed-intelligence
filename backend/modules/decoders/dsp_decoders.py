@@ -3175,6 +3175,8 @@ DEFAULT_TEST_TEXTS: dict[str, str] = {
     "ale": "TO:RINTEL TIS:W1AW AMD:CHECK IN OK",
     "wefax": "REDEEMED WEFAX",
     "sstv": "REDEEMED SSTV",
+    "noaa_apt": "NOAA-19 APT",
+    "drone_acoustic": "consumer_quad",
     "time_signal": "CHU",
     "wspr_ft8": "FT8",
 }
@@ -3285,16 +3287,41 @@ def generate_test_signal(
     if m == "sstv":
         from .advanced_decoders import encode_sstv
 
-        sstv_sub = str(p.get("sstv_mode") or "martin_m1")
+        req_sub = str(p.get("sstv_mode") or "martin_m1").strip().lower()
+        sstv_sub = "pd120" if req_sub == "auto" else req_sub
+        w_opt = int(p["width"]) if p.get("width") else None
+        h_default = 48 if sstv_sub.startswith("pd") else 24
         pcm, _ = encode_sstv(
             mode=sstv_sub,
             label=payload,
             sample_rate=sample_rate,
-            width=int(p.get("width") or 320),
-            height=int(p.get("height") or 24),
+            width=w_opt,
+            height=int(p.get("height") or h_default),
             snr_db=snr_db,
+            slant_ppm=float(p.get("slant_ppm") or 0.0),
         )
         return f"SSTV {sstv_sub.upper()} {payload.upper().strip()}", pcm
+    if m in ("noaa_apt", "apt", "noaa"):
+        from .advanced_decoders import encode_noaa_apt
+
+        pcm, _ = encode_noaa_apt(
+            label=payload,
+            sample_rate=sample_rate,
+            height=int(p.get("height") or 36),
+            snr_db=snr_db,
+        )
+        return f"NOAA APT {payload.upper().strip()}", pcm
+    if m in ("drone_acoustic", "drone"):
+        from .advanced_decoders import encode_drone_acoustic
+
+        prof = str(p.get("drone_profile") or payload or "consumer_quad").strip().lower()
+        pcm = encode_drone_acoustic(
+            drone_profile=prof,
+            duration_s=float(p.get("duration_s") or 2.5),
+            sample_rate=sample_rate,
+            snr_db=snr_db,
+        )
+        return f"DRONE {prof.upper()}", pcm
     if m == "time_signal":
         from .advanced_decoders import encode_chu, encode_dcf77, encode_wwv
 
@@ -3329,7 +3356,14 @@ def decode_audio(
     """Unified DSP decoder entry point returning `(mode, decoded_text, metadata, classification, image_*)`."""
     p = params or {}
     m = (mode or "auto").strip().lower()
-    classification = classify_signal(pcm_int16, sample_rate)
+    # For multi-minute satellite imagery passes (SSTV / WEFAX / NOAA APT), classify on a 4s slice so Hilbert stays fast
+    cls_slice = pcm_int16
+    if m in ("sstv", "wefax", "noaa_apt", "apt", "noaa"):
+        arr_view = np.asarray(pcm_int16)
+        max_cls = int(sample_rate * 4)
+        if arr_view.size > max_cls:
+            cls_slice = arr_view[-max_cls:]
+    classification = classify_signal(cls_slice, sample_rate)
 
     resolved_mode = m
     if m == "auto":
@@ -3427,13 +3461,36 @@ def decode_audio(
         res = decode_sstv(
             pcm_int16,
             sample_rate=sample_rate,
-            width=int(p.get("width") or 320),
+            width=int(p["width"]) if p.get("width") else None,
+            sstv_mode=str(p.get("sstv_mode") or "auto"),
+            slant_ppm=float(p.get("slant_ppm") or 0.0),
         )
         decoded_text = res["text"]
         image_b64 = res.pop("image_b64", None)
         image_mime = res.pop("image_mime", None)
         image_width = res.get("width") or None
         image_height = res.get("height") or None
+    elif resolved_mode in ("noaa_apt", "apt", "noaa"):
+        from .advanced_decoders import decode_noaa_apt
+
+        resolved_mode = "noaa_apt"
+        res = decode_noaa_apt(
+            pcm_int16,
+            sample_rate=sample_rate,
+            false_color=bool(p.get("false_color", False)),
+            slant_ppm=float(p.get("slant_ppm") or 0.0),
+        )
+        decoded_text = res["text"]
+        image_b64 = res.pop("image_b64", None)
+        image_mime = res.pop("image_mime", None)
+        image_width = res.get("width") or None
+        image_height = res.get("height") or None
+    elif resolved_mode in ("drone_acoustic", "drone"):
+        from .advanced_decoders import decode_drone_acoustic
+
+        resolved_mode = "drone_acoustic"
+        res = decode_drone_acoustic(pcm_int16, sample_rate=sample_rate)
+        decoded_text = res["text"]
     elif resolved_mode == "time_signal":
         from .advanced_decoders import decode_time_signal
 
@@ -3476,18 +3533,27 @@ def decode_audio(
 # ===========================================================================
 
 
+PROGRESSIVE_IMAGE_MODES: tuple[str, ...] = ("sstv", "wefax", "noaa_apt")
+
+
 @dataclass
 class StreamingDecoderSession:
-    """Stateful rolling ring-buffer decoder for continuous live SDR PCM audio chunks."""
+    """Stateful rolling ring-buffer & progressive satellite imagery decoder for live SDR PCM audio."""
 
     mode: str = "cw"
     sample_rate: int = 12000
     params: dict[str, Any] = field(default_factory=dict)
     max_buffer_seconds: float = 12.0
+    max_image_buffer_seconds: float = 260.0
     emit_interval_seconds: float = 0.75
+    image_emit_interval_seconds: float = 2.5
     overlap_seconds: float = 1.5
 
     _buffer: np.ndarray = field(default_factory=lambda: np.empty(0, dtype="<i2"), init=False)
+    _img_chunks: list[np.ndarray] = field(default_factory=list, init=False)
+    _img_samples: int = field(default=0, init=False)
+    _frame_completed: bool = field(default=False, init=False)
+    _completed_sample_mark: int = field(default=0, init=False)
     _samples_since_decode: int = field(default=0, init=False)
     _last_window_text: str = field(default="", init=False)
     _emitted_history: str = field(default="", init=False)
@@ -3496,6 +3562,10 @@ class StreamingDecoderSession:
 
     def reset(self) -> None:
         self._buffer = np.empty(0, dtype="<i2")
+        self._img_chunks = []
+        self._img_samples = 0
+        self._frame_completed = False
+        self._completed_sample_mark = 0
         self._samples_since_decode = 0
         self._last_window_text = ""
         self._emitted_history = ""
@@ -3509,17 +3579,21 @@ class StreamingDecoderSession:
         sample_rate: int | None = None,
         params: dict[str, Any] | None = None,
     ) -> None:
-        changed = False
+        mode_or_sr_changed = False
         if mode is not None and mode.strip().lower() != self.mode:
             self.mode = mode.strip().lower()
-            changed = True
+            mode_or_sr_changed = True
         if sample_rate is not None and int(sample_rate) != self.sample_rate:
             self.sample_rate = max(4000, int(sample_rate))
-            changed = True
+            mode_or_sr_changed = True
+        params_changed = False
         if params is not None:
             self.params = dict(params)
-            changed = True
-        if changed:
+            params_changed = True
+        # Preserve accumulated satellite imagery pass when only live tuning params (slant_ppm/false_color/sstv_mode) change
+        if mode_or_sr_changed:
+            self.reset()
+        elif params_changed and self.mode not in PROGRESSIVE_IMAGE_MODES:
             self.reset()
 
     def _compute_incremental_delta(self, window_text: str) -> str:
@@ -3563,25 +3637,146 @@ class StreamingDecoderSession:
             return cur
         return ""
 
+    def _coalesce_img_buffer(self) -> np.ndarray:
+        if not self._img_chunks:
+            return np.empty(0, dtype=np.float32)
+        if len(self._img_chunks) == 1:
+            buf = self._img_chunks[0]
+        else:
+            buf = np.concatenate(self._img_chunks)
+        max_samples = int(round(self.max_image_buffer_seconds * self.sample_rate))
+        if buf.size > max_samples:
+            drop = buf.size - max_samples
+            buf = buf[drop:].copy()
+            self._completed_sample_mark = max(0, self._completed_sample_mark - drop)
+        self._img_chunks = [buf]
+        self._img_samples = int(buf.size)
+        return buf
+
+    def _maybe_roll_sstv_new_vis(self, img_buf: np.ndarray) -> np.ndarray:
+        """If previous SSTV frame completed and a fresh VIS header arrived in the tail, start a clean new frame."""
+        if not self._frame_completed or self.mode != "sstv":
+            return img_buf
+        overlap = int(round(1.1 * self.sample_rate))
+        tail_start = max(0, self._completed_sample_mark - overlap)
+        tail = img_buf[tail_start:]
+        if tail.size < int(1.0 * self.sample_rate):
+            return img_buf
+        from .advanced_decoders import SSTV_VIS_MODES, _detect_sstv_vis, _fm_instantaneous_freq, _resample_for_sstv
+
+        t_work, work_sr = _resample_for_sstv(tail.astype(np.float64), self.sample_rate)
+        inst_f, _ = _fm_instantaneous_freq(t_work, work_sr, 950.0, 2550.0, smooth_samples=5)
+        vis_code, parity_ok, img_start_work = _detect_sstv_vis(inst_f, work_sr)
+        if vis_code is not None and parity_ok and vis_code in SSTV_VIS_MODES:
+            img_start_orig = int(round(img_start_work * float(self.sample_rate) / float(work_sr)))
+            # Keep ~0.95s before img_start so the full 1900 Hz leader + VIS header stays intact for the new frame
+            new_frame_start = max(0, tail_start + img_start_orig - int(round(0.95 * self.sample_rate)))
+            trimmed = img_buf[new_frame_start:].copy()
+            self._img_chunks = [trimmed]
+            self._img_samples = int(trimmed.size)
+            self._frame_completed = False
+            self._completed_sample_mark = 0
+            return trimmed
+        return img_buf
+
     def feed(self, pcm_chunk: np.ndarray | bytes | bytearray, force: bool = False) -> dict[str, Any] | None:
-        """Append PCM int16 audio chunk; returns incremental decode update when ready."""
+        """Append PCM int16/float32 audio chunk; returns incremental decode update when ready."""
         if isinstance(pcm_chunk, (bytes, bytearray, memoryview)):
             n_b = len(pcm_chunk) - (len(pcm_chunk) % 2)
-            chunk = np.frombuffer(pcm_chunk[:n_b], dtype="<i2").copy() if n_b > 0 else np.empty(0, dtype="<i2")
+            raw_i16 = np.frombuffer(pcm_chunk[:n_b], dtype="<i2").copy() if n_b > 0 else np.empty(0, dtype="<i2")
+            chunk_f32 = (raw_i16.astype(np.float32) / 32768.0) if raw_i16.size else np.empty(0, dtype=np.float32)
         else:
-            chunk = np.asarray(pcm_chunk, dtype="<i2").reshape(-1)
+            arr = np.asarray(pcm_chunk).reshape(-1)
+            if arr.size == 0:
+                raw_i16 = np.empty(0, dtype="<i2")
+                chunk_f32 = np.empty(0, dtype=np.float32)
+            elif np.issubdtype(arr.dtype, np.integer):
+                raw_i16 = arr.astype("<i2", copy=False)
+                chunk_f32 = arr.astype(np.float32) / 32768.0
+            else:
+                chunk_f32 = arr.astype(np.float32, copy=False)
+                peak = float(np.max(np.abs(chunk_f32)))
+                if peak > 2.0:
+                    chunk_f32 = chunk_f32 / 32768.0
+                raw_i16 = np.clip(np.round(chunk_f32 * 32767.0), -32767, 32767).astype("<i2")
 
-        if chunk.size > 0:
-            self._buffer = np.concatenate((self._buffer, chunk)) if self._buffer.size else chunk
-            self._samples_since_decode += int(chunk.size)
-            self._total_samples += int(chunk.size)
+        is_prog_image = self.mode in PROGRESSIVE_IMAGE_MODES
 
-            max_secs = 28.0 if self.mode in ("wefax", "sstv", "wspr_ft8", "time_signal") else self.max_buffer_seconds
+        if is_prog_image:
+            if chunk_f32.size > 0:
+                self._img_chunks.append(chunk_f32)
+                self._img_samples += int(chunk_f32.size)
+                self._samples_since_decode += int(chunk_f32.size)
+                self._total_samples += int(chunk_f32.size)
+                max_samples = int(round(self.max_image_buffer_seconds * self.sample_rate))
+                if self._img_samples > max_samples + int(self.sample_rate * 4):
+                    self._coalesce_img_buffer()
+
+            eff_emit_s = (
+                self.emit_interval_seconds
+                if abs(self.emit_interval_seconds - 0.75) > 1e-6
+                else self.image_emit_interval_seconds
+            )
+            emit_samples = max(512, int(round(eff_emit_s * self.sample_rate)))
+            if not force and self._samples_since_decode < emit_samples:
+                return None
+            if self._img_samples < max(512, int(0.45 * self.sample_rate)):
+                return None
+
+            self._samples_since_decode = 0
+            img_buf = self._coalesce_img_buffer()
+            img_buf = self._maybe_roll_sstv_new_vis(img_buf)
+            res = decode_audio(img_buf, sample_rate=self.sample_rate, mode=self.mode, params=self.params)
+            resolved = res["mode"]
+            if resolved == "sstv":
+                meta = res.get("metadata") or {}
+                prog = float(meta.get("progress_pct") or 0.0)
+                if prog >= 98.0 and not self._frame_completed:
+                    self._frame_completed = True
+                    self._completed_sample_mark = int(img_buf.size)
+
+            delta_text = res["decoded_text"] if res["decoded_text"] != self._last_window_text else ""
+            self._last_window_text = res["decoded_text"]
+            if delta_text:
+                self._emitted_history = delta_text
+
+            return {
+                "mode": resolved,
+                "requested_mode": self.mode,
+                "delta_text": delta_text,
+                "window_text": res["decoded_text"],
+                "full_text": self._emitted_history,
+                "image_b64": res.get("image_b64"),
+                "image_mime": res.get("image_mime"),
+                "image_width": res.get("image_width"),
+                "image_height": res.get("image_height"),
+                "metadata": res["metadata"],
+                "classification": res["classification"],
+                "buffered_seconds": round(self._img_samples / float(self.sample_rate), 2),
+                "total_seconds": round(self._total_samples / float(self.sample_rate), 2),
+            }
+
+        # Standard rolling ring-buffer path for text/packet/tone modes
+        if raw_i16.size > 0:
+            self._buffer = np.concatenate((self._buffer, raw_i16)) if self._buffer.size else raw_i16
+            self._samples_since_decode += int(raw_i16.size)
+            self._total_samples += int(raw_i16.size)
+
+            max_secs = (
+                28.0
+                if self.mode in ("wspr_ft8", "time_signal")
+                else (3.0 if self.mode == "drone_acoustic" else self.max_buffer_seconds)
+            )
             max_samples = int(round(max_secs * self.sample_rate))
             if self._buffer.size > max_samples:
                 self._buffer = self._buffer[-max_samples:]
 
-        emit_samples = max(256, int(round(self.emit_interval_seconds * self.sample_rate)))
+        eff_emit_s = (
+            1.5
+            if (self.mode == "drone_acoustic" and abs(self.emit_interval_seconds - 0.75) < 1e-6)
+            else self.emit_interval_seconds
+        )
+        emit_samples = max(256, int(round(eff_emit_s * self.sample_rate)))
         if not force and self._samples_since_decode < emit_samples:
             return None
         if self._buffer.size < max(256, int(0.15 * self.sample_rate)):
@@ -3605,7 +3800,7 @@ class StreamingDecoderSession:
                     if self._emitted_history
                     else delta_text
                 )
-        elif resolved in ("ctcss", "wefax", "sstv", "time_signal", "wspr_ft8"):
+        elif resolved in ("ctcss", "wefax", "sstv", "noaa_apt", "drone_acoustic", "time_signal", "wspr_ft8"):
             delta_text = res["decoded_text"] if res["decoded_text"] != self._last_window_text else ""
             self._last_window_text = res["decoded_text"]
             if delta_text:

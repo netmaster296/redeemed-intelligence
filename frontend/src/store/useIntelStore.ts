@@ -33,12 +33,16 @@ import {
   type StreamDriver,
   type StreamReceiverInfo,
   type StreamState,
+  type StreetViewFov,
+  type StreetViewTarget,
 } from '../types/rf';
 
 export interface MapFlyTarget {
   lat: number;
   lon: number;
   zoom?: number;
+  pitch?: number;
+  bearing?: number;
   ts: number;
 }
 
@@ -309,6 +313,11 @@ export interface IntelStoreState {
   baseMap: BaseMapStyle;
   layers: Record<MapLayerId, MapLayerState>;
   mapCenter: GeoPoint;
+  mapPitch: number;
+  terrainExaggeration: number;
+  streetViewTarget: StreetViewTarget | null;
+  streetViewPickMode: boolean;
+  streetViewFov: StreetViewFov | null;
   mapFlyTarget: MapFlyTarget | null;
 
   // Actions (LOCKED CONTRACT + Shell helpers)
@@ -358,7 +367,12 @@ export interface IntelStoreState {
   setBandFilter: (band: string | null) => void;
   setTargetPin: (lat: number, lon: number) => Promise<void>;
   clearTargetPin: () => void;
-  flyToLocation: (lat: number, lon: number, zoom?: number) => void;
+  flyToLocation: (
+    lat: number,
+    lon: number,
+    zoom?: number,
+    opts?: { pitch?: number; bearing?: number; enable3d?: boolean },
+  ) => void;
 
   // Async Data Actions
   refreshReceivers: (force?: boolean) => Promise<void>;
@@ -402,6 +416,12 @@ export interface IntelStoreState {
   clearExtraLayers: () => void;
   setBaseMap: (style: BaseMapStyle) => void;
   setMapCenter: (lat: number, lon: number) => void;
+  setMapPitch: (pitch: number) => void;
+  setTerrainExaggeration: (exaggeration: number) => void;
+  openStreetView: (target: StreetViewTarget) => void;
+  closeStreetView: () => void;
+  setStreetViewPickMode: (on: boolean) => void;
+  setStreetViewFov: (fov: StreetViewFov | null) => void;
   toggleLayer: (layer: MapLayerId) => void;
   setLayerOpacity: (layer: MapLayerId, opacity: number) => void;
 }
@@ -480,8 +500,16 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
     satellites: { visible: false, opacity: 0.95 },
     cables: { visible: false, opacity: 0.65 },
     intel: { visible: false, opacity: 0.9 },
+    terrain3d: { visible: true, opacity: 1.0 },
+    buildings3d: { visible: true, opacity: 0.88 },
+    models3d: { visible: true, opacity: 1.0 },
   },
   mapCenter: { lat: 26, lon: 10 },
+  mapPitch: 0,
+  terrainExaggeration: 1.5,
+  streetViewTarget: null,
+  streetViewPickMode: false,
+  streetViewFov: null,
   mapFlyTarget: null,
 
   tuneToReceiver: (rx, freqHz, mode, passband) => {
@@ -880,8 +908,30 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
     set({ targetPin: null, matchedReceivers: [] });
   },
 
-  flyToLocation: (lat, lon, zoom = 6) =>
-    set({ mapFlyTarget: { lat, lon, zoom, ts: Date.now() } }),
+  flyToLocation: (lat, lon, zoom = 6, opts) => {
+    set((s) => {
+      const nextLayers = opts?.enable3d
+        ? {
+            ...s.layers,
+            terrain3d: { ...s.layers.terrain3d, visible: true },
+            buildings3d: { ...s.layers.buildings3d, visible: true },
+            models3d: { ...s.layers.models3d, visible: true },
+          }
+        : s.layers;
+      return {
+        layers: nextLayers,
+        ...(opts?.pitch !== undefined ? { mapPitch: opts.pitch } : {}),
+        mapFlyTarget: {
+          lat,
+          lon,
+          zoom,
+          pitch: opts?.pitch,
+          bearing: opts?.bearing,
+          ts: Date.now(),
+        },
+      };
+    });
+  },
 
   refreshReceivers: async (force = false) => {
     set({ receiversLoading: true, receiversError: null });
@@ -1230,8 +1280,10 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
     };
 
     const enabledSet = new Set<MapLayerId>(presetOn[preset]);
+    const preserve3d = new Set<MapLayerId>(['terrain3d', 'buildings3d', 'models3d']);
     const nextLayers: Record<MapLayerId, MapLayerState> = { ...cur.layers };
     for (const id of Object.keys(nextLayers) as MapLayerId[]) {
+      if (preserve3d.has(id)) continue;
       const wantsOn = enabledSet.has(id);
       const isOsintLayer =
         id === 'aircraft' ||
@@ -1273,8 +1325,10 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
   clearExtraLayers: () => {
     const cur = get();
     const keepOn = new Set<MapLayerId>(['receivers', 'terminator', 'propagation']);
+    const preserve3d = new Set<MapLayerId>(['terrain3d', 'buildings3d', 'models3d']);
     const nextLayers: Record<MapLayerId, MapLayerState> = { ...cur.layers };
     for (const id of Object.keys(nextLayers) as MapLayerId[]) {
+      if (preserve3d.has(id)) continue;
       nextLayers[id] = {
         ...nextLayers[id],
         visible: keepOn.has(id),
@@ -1291,6 +1345,27 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
 
   setBaseMap: (style) => set({ baseMap: style }),
   setMapCenter: (lat, lon) => set({ mapCenter: { lat, lon } }),
+  setMapPitch: (pitch) => set({ mapPitch: Math.max(0, Math.min(82, Math.round(pitch))) }),
+  setTerrainExaggeration: (exaggeration) =>
+    set({ terrainExaggeration: Math.max(0.5, Math.min(3.5, exaggeration)) }),
+  openStreetView: (target) =>
+    set({
+      streetViewTarget: target,
+      streetViewPickMode: false,
+      streetViewFov: {
+        lat: target.lat,
+        lon: target.lon,
+        heading: target.heading ?? 0,
+        fovDeg: 75,
+      },
+    }),
+  closeStreetView: () =>
+    set({
+      streetViewTarget: null,
+      streetViewFov: null,
+    }),
+  setStreetViewPickMode: (on) => set({ streetViewPickMode: on }),
+  setStreetViewFov: (fov) => set({ streetViewFov: fov }),
 
   toggleLayer: (layer) => {
     const nextVisible = !get().layers[layer].visible;

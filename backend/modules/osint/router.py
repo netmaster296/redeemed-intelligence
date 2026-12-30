@@ -15,6 +15,7 @@ from backend.modules.osint.conflicts import fetch_events
 from backend.modules.osint.infra import fetch_cables
 from backend.modules.osint.maritime import fetch_vessels
 from backend.modules.osint.satellites import fetch_satellite_track, fetch_satellites
+from backend.modules.osint.streetview import fetch_streetview
 
 osint_router = APIRouter(prefix="/api/osint", tags=["osint"])
 
@@ -73,6 +74,7 @@ async def osint_summary(
         "endpoints": {
             "aircraft": "/api/osint/aircraft",
             "aircraft_atc": "/api/osint/aircraft/atc",
+            "streetview": "/api/osint/streetview",
             "vessels": "/api/osint/vessels",
             "events": "/api/osint/events",
             "satellites": "/api/osint/satellites",
@@ -234,3 +236,26 @@ async def osint_cables(
         include_landing_points=include_landing_points,
         force_refresh=force_refresh,
     )
+
+
+@osint_router.get("/streetview")
+async def osint_streetview(
+    lat: float = Query(..., ge=-90.0, le=90.0, description="Target latitude in decimal degrees."),
+    lon: float = Query(..., ge=-180.0, le=180.0, description="Target longitude in decimal degrees."),
+    heading: float | None = Query(default=None, description="Optional viewing compass heading in degrees (0-360)."),
+    radius_m: int = Query(default=1500, ge=100, le=10000, description="Search radius in meters (100-10000)."),
+    limit: int = Query(default=12, ge=1, le=30, description="Maximum number of ground photos to return."),
+    force_refresh: bool = Query(default=False, description="Bypass 5-minute in-memory cache."),
+) -> dict[str, Any]:
+    """Live zero-key 360° & ground-level Street View imagery aggregator (Panoramax, Wikimedia Commons, optional Mapillary)."""
+    try:
+        return await fetch_streetview(
+            lat=lat,
+            lon=lon,
+            heading=heading,
+            radius_m=radius_m,
+            limit=limit,
+            force_refresh=force_refresh,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

@@ -1,4 +1,9 @@
-import type { GeoJSONFeature, GeoJSONFeatureCollection, ReceiverMatch } from '../../types/rf';
+import type {
+  GeoJSONFeature,
+  GeoJSONFeatureCollection,
+  ReceiverMatch,
+  StreetViewFov,
+} from '../../types/rf';
 
 export const ITU_BAND_BOUNDS: Record<string, [number, number]> = {
   ELF: [3, 30],
@@ -154,6 +159,75 @@ export function buildBearingLinesGeoJson(
     });
   }
   return { type: 'FeatureCollection', features };
+}
+
+/**
+ * Builds a translucent geodesic Camera FOV wedge Polygon + origin Point
+ * for visualizing the active Street View / 360° camera look direction on the map.
+ */
+export function buildCameraFovConeGeoJson(
+  fov: StreetViewFov | null,
+  radiusMeters = 180,
+): GeoJSONFeatureCollection {
+  if (!fov || !Number.isFinite(fov.lat) || !Number.isFinite(fov.lon)) {
+    return EMPTY_FC;
+  }
+
+  const earthR = 6_371_000;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const toDeg = (r: number) => (r * 180) / Math.PI;
+
+  const lat1 = toRad(fov.lat);
+  const lon1 = toRad(fov.lon);
+  const angularDist = radiusMeters / earthR;
+  const halfFov = Math.max(15, Math.min(140, fov.fovDeg || 70)) / 2;
+  const startDeg = fov.heading - halfFov;
+  const endDeg = fov.heading + halfFov;
+  const steps = 16;
+
+  const ring: [number, number][] = [[fov.lon, fov.lat]];
+  for (let i = 0; i <= steps; i++) {
+    const brg = toRad(startDeg + ((endDeg - startDeg) * i) / steps);
+    const sinLat2 =
+      Math.sin(lat1) * Math.cos(angularDist) +
+      Math.cos(lat1) * Math.sin(angularDist) * Math.cos(brg);
+    const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat2)));
+    const lon2 =
+      lon1 +
+      Math.atan2(
+        Math.sin(brg) * Math.sin(angularDist) * Math.cos(lat1),
+        Math.cos(angularDist) - Math.sin(lat1) * Math.sin(lat2),
+      );
+    ring.push([toDeg(lon2), toDeg(lat2)]);
+  }
+  ring.push([fov.lon, fov.lat]);
+
+  return {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        geometry: {
+          type: 'Polygon',
+          coordinates: [ring],
+        },
+        properties: {
+          heading: Math.round(fov.heading),
+          fov_deg: Math.round(fov.fovDeg),
+        },
+      },
+      {
+        type: 'Feature',
+        geometry: {
+          type: 'Point',
+          coordinates: [fov.lon, fov.lat],
+        },
+        properties: {
+          heading: Math.round(fov.heading),
+        },
+      },
+    ],
+  };
 }
 
 export const EMPTY_FC: GeoJSONFeatureCollection = {

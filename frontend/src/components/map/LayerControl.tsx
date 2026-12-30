@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Box,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -56,6 +57,8 @@ export const LayerControl: React.FC = () => {
   const activeMapPreset = useIntelStore((s) => s.activeMapPreset);
   const applyMapPreset = useIntelStore((s) => s.applyMapPreset);
   const clearExtraLayers = useIntelStore((s) => s.clearExtraLayers);
+  const terrainExaggeration = useIntelStore((s) => s.terrainExaggeration);
+  const setTerrainExaggeration = useIntelStore((s) => s.setTerrainExaggeration);
 
   const health = useIntelStore((s) => s.health);
   const receivers = useIntelStore((s) => s.receivers);
@@ -100,6 +103,36 @@ export const LayerControl: React.FC = () => {
   }, [receivers, bandFilter]);
 
   const activeLayerCount = Object.values(layers).filter((l) => l.visible).length;
+
+  const scene3dItems: {
+    id: MapLayerId;
+    label: string;
+    color: string;
+    badge: string;
+    hasOpacity: boolean;
+  }[] = [
+    {
+      id: 'terrain3d',
+      label: '3D Terrain Elevation',
+      color: '#5dc98a',
+      badge: `${terrainExaggeration.toFixed(1)}× DEM`,
+      hasOpacity: false,
+    },
+    {
+      id: 'buildings3d',
+      label: '3D Buildings & Runways',
+      color: '#f2be42',
+      badge: 'Z≥10.5',
+      hasOpacity: true,
+    },
+    {
+      id: 'models3d',
+      label: '3D Aircraft & Ships',
+      color: '#7dd3fc',
+      badge: '3D GL',
+      hasOpacity: false,
+    },
+  ];
 
   const rfLayerItems: {
     id: MapLayerId;
@@ -346,6 +379,94 @@ export const LayerControl: React.FC = () => {
                 </button>
               </div>
             )}
+
+            {/* 3D Terrain, Extruded Buildings, Runways & WebGL Models */}
+            <div
+              className="space-y-1 border-t pt-2"
+              style={{ borderColor: 'var(--rule)' }}
+              data-testid="layer-3d-section"
+            >
+              <div className="flex items-center justify-between text-[9.5px] font-bold uppercase tracking-wider text-muted">
+                <span className="flex items-center gap-1">
+                  <Box className="h-2.5 w-2.5 text-gold" />
+                  3D Scene &amp; Models
+                </span>
+                {layers.terrain3d.visible && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTerrainExaggeration(
+                        terrainExaggeration >= 2.2
+                          ? 1.0
+                          : Math.round((terrainExaggeration + 0.5) * 10) / 10,
+                      )
+                    }
+                    title="Cycle 3D terrain relief exaggeration (1.0× / 1.5× / 2.0× / 2.5×)"
+                    className="rounded border px-1 py-0 text-[8.5px] font-mono-num text-gold hover:border-gold"
+                    style={{ borderColor: 'var(--rule)', background: 'var(--desk)' }}
+                  >
+                    Relief {terrainExaggeration.toFixed(1)}×
+                  </button>
+                )}
+              </div>
+
+              {scene3dItems.map((item) => {
+                const state = layers[item.id];
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded border px-2 py-1"
+                    style={{
+                      background: 'var(--paper-alt)',
+                      borderColor: state.visible ? 'var(--rule-hi)' : 'var(--rule)',
+                      opacity: state.visible ? 1 : 0.65,
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <label className="flex min-w-0 cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          data-testid={`layer-toggle-${item.id}`}
+                          checked={state.visible}
+                          onChange={() => toggleLayer(item.id)}
+                          className="h-3 w-3 cursor-pointer accent-[#f2be42]"
+                        />
+                        <span
+                          className="inline-block h-2 w-2 shrink-0 rounded-sm"
+                          style={{ background: item.color }}
+                        />
+                        <span className="truncate text-[10.5px] font-medium text-ink">
+                          {item.label}
+                        </span>
+                      </label>
+                      <span className="shrink-0 rounded bg-desk px-1.5 py-0.5 text-[9px] font-semibold text-gc-slate font-mono-num">
+                        {item.badge}
+                      </span>
+                    </div>
+
+                    {state.visible && item.hasOpacity && (
+                      <div className="mt-1 flex items-center gap-2 pl-4">
+                        <span className="text-[9px] text-muted">Opacity</span>
+                        <input
+                          type="range"
+                          min={0.2}
+                          max={1}
+                          step={0.05}
+                          value={state.opacity}
+                          onChange={(e) =>
+                            setLayerOpacity(item.id, parseFloat(e.target.value))
+                          }
+                          className="ri-slider flex-1"
+                        />
+                        <span className="w-7 text-right text-[9px] text-muted font-mono-num">
+                          {Math.round(state.opacity * 100)}%
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
 
             {/* Active RF & Geo Overlays */}
             <div className="space-y-1.5">

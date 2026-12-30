@@ -25,6 +25,7 @@ export default defineConfig({
       output: {
         manualChunks: {
           maplibre: ['maplibre-gl'],
+          three: ['three'],
           icons: ['lucide-react'],
         },
       },

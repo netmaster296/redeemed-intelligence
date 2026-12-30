@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import maplibregl, { type GeoJSONSource, type Map as MapLibreMap } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { Crosshair, ExternalLink, Radio, X } from 'lucide-react';
+import { Box, Camera, Compass, Crosshair, ExternalLink, Radio, X } from 'lucide-react';
 import { api } from '../../api/client';
 import { rankStreamableCandidates, useIntelStore } from '../../store/useIntelStore';
 import {
@@ -9,6 +9,7 @@ import {
   formatReceiverTypeLabel,
   normalizeOsintDemodMode,
   type AircraftAtcResponse,
+  type AppTheme,
   type BaseMapStyle,
   type GeoJSONFeatureCollection,
   type MapLayerId,
@@ -18,10 +19,12 @@ import {
 } from '../../types/rf';
 import {
   buildBearingLinesGeoJson,
+  buildCameraFovConeGeoJson,
   EMPTY_FC,
   latLonToMaidenhead,
   receiverMatchesBand,
 } from './geoUtils';
+import { ThreeModelsLayer } from './ThreeModelsLayer';
 
 const BASE_LAYER_GROUPS: Record<BaseMapStyle, string[]> = {
   dark: ['base-dark', 'base-dark-labels'],
@@ -41,6 +44,64 @@ function applyBaseMapToMap(map: MapLibreMap, baseMap: BaseMapStyle): void {
   }
 }
 
+function applySkyToMap(
+  map: MapLibreMap,
+  theme: AppTheme,
+  baseMap: BaseMapStyle,
+): void {
+  try {
+    if (theme === 'light' || baseMap === 'light') {
+      map.setSky({
+        'sky-color': '#9fc4e8',
+        'sky-horizon-blend': 0.5,
+        'horizon-color': '#dce8f5',
+        'horizon-fog-blend': 0.6,
+        'fog-color': '#e8eef5',
+        'fog-ground-blend': 0.4,
+      });
+    } else if (theme === 'cyan') {
+      map.setSky({
+        'sky-color': '#06111c',
+        'sky-horizon-blend': 0.45,
+        'horizon-color': '#10293d',
+        'horizon-fog-blend': 0.6,
+        'fog-color': '#091521',
+        'fog-ground-blend': 0.35,
+      });
+    } else {
+      map.setSky({
+        'sky-color': '#0a0d14',
+        'sky-horizon-blend': 0.48,
+        'horizon-color': '#211d18',
+        'horizon-fog-blend': 0.65,
+        'fog-color': '#14171f',
+        'fog-ground-blend': 0.35,
+      });
+    }
+  } catch {
+    // setSky optional if WebGL backend does not support atmospheric sky
+  }
+}
+
+function applyTerrainToMap(
+  map: MapLibreMap,
+  enabled: boolean,
+  exaggeration: number,
+): void {
+  try {
+    if (enabled && map.getSource('terrain-dem')) {
+      map.setTerrain({ source: 'terrain-dem', exaggeration });
+    } else {
+      map.setTerrain(null);
+    }
+  } catch {
+    // Gracefully skip if DEM terrain cannot attach in software WebGL
+  }
+  if (map.getLayer('terrain-hillshade')) {
+    map.setLayoutProperty('terrain-hillshade', 'visibility', enabled ? 'visible' : 'none');
+  }
+}
+
 function applyLayersToMap(
   map: MapLibreMap,
   layers: Record<MapLayerId, MapLayerState>,
@@ -50,6 +111,22 @@ function applyLayersToMap(
       map.setLayoutProperty(id, 'visibility', visible ? 'visible' : 'none');
     }
   };
+
+  // 3D Extruded Buildings & Real Airport Runways / Taxiways / Aprons
+  const b3dVis = layers.buildings3d.visible;
+  setVis('buildings-3d-layer', b3dVis);
+  setVis('aeroway-apron-layer', b3dVis);
+  setVis('aeroway-taxiway-layer', b3dVis);
+  setVis('aeroway-runway-fill', b3dVis);
+  setVis('aeroway-runway-line', b3dVis);
+  setVis('aeroway-runway-labels', b3dVis);
+  if (map.getLayer('buildings-3d-layer')) {
+    map.setPaintProperty(
+      'buildings-3d-layer',
+      'fill-extrusion-opacity',
+      layers.buildings3d.opacity,
+    );
+  }
 
   setVis('receivers-layer', layers.receivers.visible);
   if (map.getLayer('receivers-layer')) {
@@ -90,14 +167,42 @@ function applyLayersToMap(
     map.setPaintProperty('bearing-lines-layer', 'line-opacity', layers.propagation.opacity);
   }
 
+  // 2D/3D LOD Crossfade: softly fade 2D icons at zoom >= 11.2 when 3D WebGL models are ON
+  // while keeping hit targets 100% clickable!
+  const models3dOn = layers.models3d.visible;
+
   setVis('aircraft-layer', layers.aircraft.visible);
   if (map.getLayer('aircraft-layer')) {
-    map.setPaintProperty('aircraft-layer', 'icon-opacity', layers.aircraft.opacity);
+    if (models3dOn) {
+      map.setPaintProperty('aircraft-layer', 'icon-opacity', [
+        'interpolate',
+        ['linear'],
+        ['zoom'],
+        10.8,
+        layers.aircraft.opacity,
+        11.8,
+        Math.min(0.22, layers.aircraft.opacity),
+      ]);
+    } else {
+      map.setPaintProperty('aircraft-layer', 'icon-opacity', layers.aircraft.opacity);
+    }
   }
 
   setVis('vessels-layer', layers.vessels.visible);
   if (map.getLayer('vessels-layer')) {
-    map.setPaintProperty('vessels-layer', 'icon-opacity', layers.vessels.opacity);
+    if (models3dOn) {
+      map.setPaintProperty('vessels-layer', 'icon-opacity', [
+        'interpolate',
+        ['linear'],
+        ['zoom'],
+        10.8,
+        layers.vessels.opacity,
+        11.8,
+        Math.min(0.22, layers.vessels.opacity),
+      ]);
+    } else {
+      map.setPaintProperty('vessels-layer', 'icon-opacity', layers.vessels.opacity);
+    }
   }
 
   setVis('events-layer', layers.events.visible);
@@ -265,7 +370,23 @@ function createSatelliteIcon(): ImageData {
 function buildInitialStyle(initialBase: BaseMapStyle): maplibregl.StyleSpecification {
   return {
     version: 8,
+    glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: {
+      'terrain-dem': {
+        type: 'raster-dem',
+        tiles: [
+          'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png',
+        ],
+        encoding: 'terrarium',
+        tileSize: 256,
+        maxzoom: 15,
+        attribution: 'Elevation © Mapzen / AWS Open Data',
+      },
+      openfreemap: {
+        type: 'vector',
+        url: 'https://tiles.openfreemap.org/planet',
+        attribution: 'Vector © OpenFreeMap / OpenStreetMap',
+      },
       'src-dark': {
         type: 'raster',
         tiles: [
@@ -343,6 +464,18 @@ function buildInitialStyle(initialBase: BaseMapStyle): maplibregl.StyleSpecifica
         source: 'src-light',
         layout: { visibility: initialBase === 'light' ? 'visible' : 'none' },
       },
+      {
+        id: 'terrain-hillshade',
+        type: 'hillshade',
+        source: 'terrain-dem',
+        layout: { visibility: 'visible' },
+        paint: {
+          'hillshade-exaggeration': 0.26,
+          'hillshade-shadow-color': '#05070c',
+          'hillshade-highlight-color': '#f2be42',
+          'hillshade-accent-color': '#1f2937',
+        },
+      },
     ],
   };
 }
@@ -352,9 +485,18 @@ export const TacticalMap: React.FC = () => {
   const mapRef = useRef<MapLibreMap | null>(null);
   const popupRef = useRef<maplibregl.Popup | null>(null);
   const mapLoadedRef = useRef(false);
+  const threeLayerRef = useRef<ThreeModelsLayer | null>(null);
 
+  const theme = useIntelStore((s) => s.theme);
   const baseMap = useIntelStore((s) => s.baseMap);
   const layers = useIntelStore((s) => s.layers);
+  const mapPitch = useIntelStore((s) => s.mapPitch);
+  const terrainExaggeration = useIntelStore((s) => s.terrainExaggeration);
+  const streetViewPickMode = useIntelStore((s) => s.streetViewPickMode);
+  const setStreetViewPickMode = useIntelStore((s) => s.setStreetViewPickMode);
+  const streetViewFov = useIntelStore((s) => s.streetViewFov);
+  const openStreetView = useIntelStore((s) => s.openStreetView);
+  const flyToLocation = useIntelStore((s) => s.flyToLocation);
   const receivers = useIntelStore((s) => s.receivers);
   const satnogsStations = useIntelStore((s) => s.satnogsStations);
   const repeaters = useIntelStore((s) => s.repeaters);
@@ -495,6 +637,11 @@ export const TacticalMap: React.FC = () => {
     [targetPin, matchedReceivers],
   );
 
+  const streetViewFovGeo = useMemo(
+    () => buildCameraFovConeGeoJson(streetViewFov),
+    [streetViewFov],
+  );
+
   const targetPinGeo = useMemo<GeoJSONFeatureCollection>(() => {
     if (!targetPin) return EMPTY_FC;
     return {
@@ -611,7 +758,8 @@ export const TacticalMap: React.FC = () => {
       center: [10, 26],
       zoom: 2.1,
       minZoom: 1.2,
-      maxZoom: 17,
+      maxZoom: 18,
+      maxPitch: 82,
       attributionControl: { compact: true },
     });
 
@@ -627,6 +775,8 @@ export const TacticalMap: React.FC = () => {
       actions?: {
         label: string;
         primary?: boolean;
+        instant?: boolean;
+        testId?: string;
         onClick?: () => void | boolean | Promise<void | boolean>;
         href?: string;
       }[],
@@ -721,6 +871,7 @@ export const TacticalMap: React.FC = () => {
           } else if (act.onClick) {
             const btn = document.createElement('button');
             btn.type = 'button';
+            if (act.testId) btn.setAttribute('data-testid', act.testId);
             btn.textContent = act.label;
             btn.style.flex = act.primary ? '1' : '0 0 auto';
             btn.style.background = act.primary ? 'var(--gold)' : 'var(--paper-alt)';
@@ -734,6 +885,14 @@ export const TacticalMap: React.FC = () => {
             btn.addEventListener('click', async (ev) => {
               ev.preventDefault();
               ev.stopPropagation();
+              if (act.instant) {
+                try {
+                  await act.onClick?.();
+                } finally {
+                  popupRef.current?.remove();
+                }
+                return;
+              }
               const orig = act.label;
               btn.disabled = true;
               btn.textContent = 'Connecting…';
@@ -875,6 +1034,72 @@ export const TacticalMap: React.FC = () => {
         meta.appendChild(l2);
       }
       root.appendChild(meta);
+
+      // Compact 3D View + Street View tactical action bar
+      const acHeading =
+        p.heading_deg !== undefined && p.heading_deg !== null
+          ? Number(p.heading_deg)
+          : p.track !== undefined && p.track !== null
+            ? Number(p.track)
+            : 0;
+      const viewRow = document.createElement('div');
+      viewRow.style.display = 'flex';
+      viewRow.style.gap = '5px';
+      viewRow.style.marginBottom = '5px';
+
+      const btn3d = document.createElement('button');
+      btn3d.type = 'button';
+      btn3d.setAttribute('data-testid', 'popup-3d-view-btn');
+      btn3d.textContent = '◱ 3D View';
+      btn3d.style.flex = '1';
+      btn3d.style.background = 'var(--paper-alt)';
+      btn3d.style.color = 'var(--gold)';
+      btn3d.style.border = '1px solid var(--rule-hi)';
+      btn3d.style.borderRadius = '4px';
+      btn3d.style.padding = '3px 6px';
+      btn3d.style.fontSize = '10px';
+      btn3d.style.fontWeight = '700';
+      btn3d.style.fontFamily = 'var(--mono)';
+      btn3d.style.cursor = 'pointer';
+      btn3d.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        useIntelStore.getState().flyToLocation(coords[1], coords[0], 15.2, {
+          pitch: 66,
+          bearing: Number.isFinite(acHeading) ? acHeading : 0,
+          enable3d: true,
+        });
+      });
+
+      const btnSv = document.createElement('button');
+      btnSv.type = 'button';
+      btnSv.setAttribute('data-testid', 'popup-streetview-btn');
+      btnSv.textContent = '📷 Street View';
+      btnSv.style.flex = '1';
+      btnSv.style.background = 'var(--paper-alt)';
+      btnSv.style.color = 'var(--ink)';
+      btnSv.style.border = '1px solid var(--rule-hi)';
+      btnSv.style.borderRadius = '4px';
+      btnSv.style.padding = '3px 6px';
+      btnSv.style.fontSize = '10px';
+      btnSv.style.fontWeight = '700';
+      btnSv.style.fontFamily = 'var(--mono)';
+      btnSv.style.cursor = 'pointer';
+      btnSv.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        useIntelStore.getState().openStreetView({
+          lat: coords[1],
+          lon: coords[0],
+          heading: Number.isFinite(acHeading) ? acHeading : null,
+          label: `${callsign} Ground Track`,
+          entityType: 'aircraft',
+        });
+      });
+
+      viewRow.appendChild(btn3d);
+      viewRow.appendChild(btnSv);
+      root.appendChild(viewRow);
 
       // Dynamic ATC Sector container (hydrated live via /api/osint/aircraft/atc)
       const atcBox = document.createElement('div');
@@ -1352,6 +1577,131 @@ export const TacticalMap: React.FC = () => {
       map.addSource('satellites', { type: 'geojson', data: empty });
       map.addSource('intel-points', { type: 'geojson', data: empty });
       map.addSource('target-pin', { type: 'geojson', data: empty });
+      map.addSource('streetview-fov', { type: 'geojson', data: empty });
+
+      // 0. OpenFreeMap Real Airport Runways, Taxiways, Aprons & Labels (Z >= 10.5)
+      map.addLayer({
+        id: 'aeroway-apron-layer',
+        type: 'fill',
+        source: 'openfreemap',
+        'source-layer': 'aeroway',
+        minzoom: 10.5,
+        filter: ['==', ['get', 'class'], 'apron'],
+        paint: {
+          'fill-color': '#252b36',
+          'fill-opacity': 0.58,
+        },
+      });
+      map.addLayer({
+        id: 'aeroway-taxiway-layer',
+        type: 'line',
+        source: 'openfreemap',
+        'source-layer': 'aeroway',
+        minzoom: 11,
+        filter: ['==', ['get', 'class'], 'taxiway'],
+        paint: {
+          'line-color': '#4b5563',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.2, 16, 6.5],
+          'line-opacity': 0.85,
+        },
+      });
+      map.addLayer({
+        id: 'aeroway-runway-fill',
+        type: 'fill',
+        source: 'openfreemap',
+        'source-layer': 'aeroway',
+        minzoom: 10.5,
+        filter: [
+          'all',
+          ['==', ['geometry-type'], 'Polygon'],
+          ['==', ['get', 'class'], 'runway'],
+        ],
+        paint: {
+          'fill-color': '#1a1f29',
+          'fill-outline-color': '#e0a82e',
+          'fill-opacity': 0.9,
+        },
+      });
+      map.addLayer({
+        id: 'aeroway-runway-line',
+        type: 'line',
+        source: 'openfreemap',
+        'source-layer': 'aeroway',
+        minzoom: 10.5,
+        filter: [
+          'all',
+          ['==', ['geometry-type'], 'LineString'],
+          ['==', ['get', 'class'], 'runway'],
+        ],
+        paint: {
+          'line-color': '#232a36',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 10.5, 3, 15.5, 16],
+          'line-opacity': 0.92,
+        },
+      });
+      map.addLayer({
+        id: 'aeroway-runway-labels',
+        type: 'symbol',
+        source: 'openfreemap',
+        'source-layer': 'aeroway',
+        minzoom: 12,
+        filter: [
+          'all',
+          ['==', ['geometry-type'], 'LineString'],
+          ['==', ['get', 'class'], 'runway'],
+          ['has', 'ref'],
+        ],
+        layout: {
+          'text-field': ['get', 'ref'],
+          'text-font': ['Noto Sans Bold'],
+          'text-size': ['interpolate', ['linear'], ['zoom'], 12, 10, 16, 13],
+          'symbol-placement': 'line-center',
+        },
+        paint: {
+          'text-color': '#f2be42',
+          'text-halo-color': '#0c0e12',
+          'text-halo-width': 1.4,
+        },
+      });
+
+      // 0b. 3D Extruded Buildings (OpenFreeMap planet vector tiles, Z >= 13)
+      map.addLayer({
+        id: 'buildings-3d-layer',
+        type: 'fill-extrusion',
+        source: 'openfreemap',
+        'source-layer': 'building',
+        minzoom: 13,
+        filter: ['!=', ['get', 'hide_3d'], true],
+        paint: {
+          'fill-extrusion-color': [
+            'interpolate',
+            ['linear'],
+            ['coalesce', ['get', 'render_height'], 12],
+            0,
+            '#232834',
+            25,
+            '#313847',
+            80,
+            '#464a56',
+            180,
+            '#7b6738',
+            320,
+            '#c89832',
+          ],
+          'fill-extrusion-height': [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            13,
+            0,
+            13.7,
+            ['coalesce', ['get', 'render_height'], 12],
+          ],
+          'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+          'fill-extrusion-opacity': 0.88,
+          'fill-extrusion-vertical-gradient': true,
+        },
+      });
 
       // 1. Solar Terminator Overlay (Polygon fill + LineString greyline only!)
       map.addLayer({
@@ -1654,6 +2004,50 @@ export const TacticalMap: React.FC = () => {
         },
       });
 
+      // 16. Active Street View Camera FOV Cone (live gold wedge + camera origin)
+      map.addLayer({
+        id: 'streetview-fov-fill',
+        type: 'fill',
+        source: 'streetview-fov',
+        filter: ['==', ['geometry-type'], 'Polygon'],
+        paint: {
+          'fill-color': '#f2be42',
+          'fill-opacity': 0.28,
+        },
+      });
+      map.addLayer({
+        id: 'streetview-fov-line',
+        type: 'line',
+        source: 'streetview-fov',
+        filter: ['==', ['geometry-type'], 'Polygon'],
+        paint: {
+          'line-color': '#f2be42',
+          'line-width': 1.8,
+          'line-opacity': 0.9,
+        },
+      });
+      map.addLayer({
+        id: 'streetview-fov-origin',
+        type: 'circle',
+        source: 'streetview-fov',
+        filter: ['==', ['geometry-type'], 'Point'],
+        paint: {
+          'circle-radius': 5.5,
+          'circle-color': '#f2be42',
+          'circle-stroke-color': '#0c0e12',
+          'circle-stroke-width': 2,
+        },
+      });
+
+      // 17. True WebGL Three.js 3D Aircraft & Ship Models Layer (Z >= 10.5)
+      try {
+        const threeLayer = new ThreeModelsLayer();
+        threeLayerRef.current = threeLayer;
+        map.addLayer(threeLayer);
+      } catch {
+        threeLayerRef.current = null;
+      }
+
       const interactiveLayers = [
         'aircraft-layer',
         'satellites-layer',
@@ -1668,15 +2062,29 @@ export const TacticalMap: React.FC = () => {
 
       for (const lid of interactiveLayers) {
         map.on('mouseenter', lid, () => {
-          map.getCanvas().style.cursor = 'pointer';
+          if (!useIntelStore.getState().streetViewPickMode) {
+            map.getCanvas().style.cursor = 'pointer';
+          }
         });
         map.on('mouseleave', lid, () => {
-          map.getCanvas().style.cursor = '';
+          map.getCanvas().style.cursor = useIntelStore.getState().streetViewPickMode
+            ? 'crosshair'
+            : '';
         });
       }
 
-      // Unified priority-ordered click dispatcher (top-most layer wins; empty map drops target pin)
+      // Unified priority-ordered click dispatcher (Street View pick mode first; top-most layer wins; empty map drops target pin)
       map.on('click', (e) => {
+        const stClick = useIntelStore.getState();
+        if (stClick.streetViewPickMode) {
+          stClick.openStreetView({
+            lat: e.lngLat.lat,
+            lon: e.lngLat.lng,
+            label: 'Ground Location',
+          });
+          return;
+        }
+
         const existingLayers = interactiveLayers.filter((id) => Boolean(map.getLayer(id)));
         const hits = map.queryRenderedFeatures(e.point, { layers: existingLayers });
 
@@ -1740,6 +2148,8 @@ export const TacticalMap: React.FC = () => {
           const actions: {
             label: string;
             primary?: boolean;
+            instant?: boolean;
+            testId?: string;
             onClick?: () => void | boolean | Promise<void | boolean>;
             href?: string;
           }[] = [];
@@ -1753,12 +2163,37 @@ export const TacticalMap: React.FC = () => {
             actions.push({ label: 'OPEN WEB UI ↗', href: rx.url });
           }
           if (rx.lat !== null && rx.lon !== null) {
+            const rxLat = rx.lat;
+            const rxLon = rx.lon;
             actions.push({
               label: 'PIN',
+              instant: true,
               onClick: () => {
-                if (rx.lat !== null && rx.lon !== null) {
-                  void useIntelStore.getState().setTargetPin(rx.lat, rx.lon);
-                }
+                void useIntelStore.getState().setTargetPin(rxLat, rxLon);
+              },
+            });
+            actions.push({
+              label: '◱ 3D',
+              instant: true,
+              testId: 'popup-3d-view-btn',
+              onClick: () => {
+                useIntelStore.getState().flyToLocation(rxLat, rxLon, 16.0, {
+                  pitch: 65,
+                  enable3d: true,
+                });
+              },
+            });
+            actions.push({
+              label: '📷 SV',
+              instant: true,
+              testId: 'popup-streetview-btn',
+              onClick: () => {
+                useIntelStore.getState().openStreetView({
+                  lat: rxLat,
+                  lon: rxLon,
+                  label: rx.name,
+                  entityType: 'receiver',
+                });
               },
             });
           }
@@ -1837,8 +2272,10 @@ export const TacticalMap: React.FC = () => {
         if (layerId === 'vessels-layer') {
           const suggestedHz = Number(p.suggested_rf_hz ?? 156_800_000);
           const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'fm'));
+          const vHeading = Number(p.true_heading_deg ?? p.heading_deg ?? p.cog_deg ?? 0) || 0;
+          const vName = String(p.name || `MMSI ${p.mmsi}`);
           openEntityPopup(
-            String(p.name || `MMSI ${p.mmsi}`),
+            vName,
             String(p.ship_category ?? 'AIS').toUpperCase(),
             '#38bdf8',
             [
@@ -1883,6 +2320,32 @@ export const TacticalMap: React.FC = () => {
                     },
                   ]
                 : []),
+              {
+                label: '◱ 3D View',
+                instant: true,
+                testId: 'popup-3d-view-btn',
+                onClick: () => {
+                  useIntelStore.getState().flyToLocation(coords[1], coords[0], 15.5, {
+                    pitch: 66,
+                    bearing: vHeading,
+                    enable3d: true,
+                  });
+                },
+              },
+              {
+                label: '📷 Street View',
+                instant: true,
+                testId: 'popup-streetview-btn',
+                onClick: () => {
+                  useIntelStore.getState().openStreetView({
+                    lat: coords[1],
+                    lon: coords[0],
+                    heading: vHeading,
+                    label: vName,
+                    entityType: 'vessel',
+                  });
+                },
+              },
             ],
           );
           return;
@@ -2067,14 +2530,31 @@ export const TacticalMap: React.FC = () => {
 
       map.on('moveend', () => {
         const c = map.getCenter();
-        useIntelStore.getState().setMapCenter(c.lat, c.lng);
+        const st = useIntelStore.getState();
+        st.setMapCenter(c.lat, c.lng);
+        st.setMapPitch(map.getPitch());
       });
 
-      // Apply latest store baseMap & layer visibility/opacity immediately on load
+      map.on('pitchend', () => {
+        useIntelStore.getState().setMapPitch(map.getPitch());
+      });
+
+      // Apply latest store baseMap, 3D terrain/sky/models & layer visibility/opacity immediately on load
       // so changes toggled before map.on('load') completes are never dropped.
       const latest = useIntelStore.getState();
       applyBaseMapToMap(map, latest.baseMap);
+      applySkyToMap(map, latest.theme, latest.baseMap);
+      applyTerrainToMap(map, latest.layers.terrain3d.visible, latest.terrainExaggeration);
       applyLayersToMap(map, latest.layers);
+      if (threeLayerRef.current) {
+        threeLayerRef.current.setEnabled(latest.layers.models3d.visible);
+        threeLayerRef.current.setData(
+          latest.aircraftGeo,
+          latest.layers.aircraft.visible,
+          latest.vesselsGeo,
+          latest.layers.vessels.visible,
+        );
+      }
     });
 
     const ro = new ResizeObserver(() => {
@@ -2086,17 +2566,52 @@ export const TacticalMap: React.FC = () => {
       ro.disconnect();
       popupRef.current?.remove();
       mapLoadedRef.current = false;
+      threeLayerRef.current = null;
       map.remove();
       mapRef.current = null;
     };
   }, [selectReceiver]);
 
-  // Base map zero-flicker switch
+  // Base map zero-flicker switch + sky adaptation
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapLoadedRef.current) return;
     applyBaseMapToMap(map, baseMap);
-  }, [baseMap]);
+    applySkyToMap(map, theme, baseMap);
+  }, [baseMap, theme]);
+
+  // 3D Terrain DEM & exaggeration sync
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoadedRef.current) return;
+    applyTerrainToMap(map, layers.terrain3d.visible, terrainExaggeration);
+  }, [layers.terrain3d.visible, terrainExaggeration]);
+
+  // 3D WebGL Aircraft & Vessel models sync
+  useEffect(() => {
+    const layer = threeLayerRef.current;
+    if (!layer) return;
+    layer.setEnabled(layers.models3d.visible);
+    layer.setData(
+      aircraftGeo,
+      layers.aircraft.visible,
+      vesselsGeo,
+      layers.vessels.visible,
+    );
+  }, [
+    layers.models3d.visible,
+    layers.aircraft.visible,
+    layers.vessels.visible,
+    aircraftGeo,
+    vesselsGeo,
+  ]);
+
+  // Street View pick mode cursor hint
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    map.getCanvas().style.cursor = streetViewPickMode ? 'crosshair' : '';
+  }, [streetViewPickMode]);
 
   const syncSource = (sourceId: string, data: GeoJSONFeatureCollection) => {
     const map = mapRef.current;
@@ -2122,6 +2637,7 @@ export const TacticalMap: React.FC = () => {
       syncSource('cables', cablesGeo);
       syncSource('intel-points', intelPointsGeo);
       syncSource('intel-arcs', intelArcsGeo);
+      syncSource('streetview-fov', streetViewFovGeo);
     };
     const map = mapRef.current;
     if (!map) return;
@@ -2149,9 +2665,10 @@ export const TacticalMap: React.FC = () => {
     cablesGeo,
     intelPointsGeo,
     intelArcsGeo,
+    streetViewFovGeo,
   ]);
 
-  // Sync visibility & opacity across all 11 layers
+  // Sync visibility & opacity across all map layers
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapLoadedRef.current) return;
@@ -2164,45 +2681,197 @@ export const TacticalMap: React.FC = () => {
     map.flyTo({
       center: [mapFlyTarget.lon, mapFlyTarget.lat],
       zoom: mapFlyTarget.zoom ?? 6,
-      duration: 900,
+      ...(mapFlyTarget.pitch !== undefined ? { pitch: mapFlyTarget.pitch } : {}),
+      ...(mapFlyTarget.bearing !== undefined ? { bearing: mapFlyTarget.bearing } : {}),
+      duration: 950,
     });
   }, [mapFlyTarget]);
 
+  const handleToggle3dPitch = () => {
+    const map = mapRef.current;
+    if (!map) return;
+    const isTilted = map.getPitch() >= 15;
+    if (isTilted) {
+      map.easeTo({ pitch: 0, bearing: 0, duration: 550 });
+      useIntelStore.getState().setMapPitch(0);
+    } else {
+      const st = useIntelStore.getState();
+      if (!st.layers.terrain3d.visible) st.toggleLayer('terrain3d');
+      if (!st.layers.buildings3d.visible) st.toggleLayer('buildings3d');
+      map.easeTo({ pitch: 62, duration: 600 });
+      st.setMapPitch(62);
+    }
+  };
+
+  const handleResetNorth2d = () => {
+    const map = mapRef.current;
+    if (!map) return;
+    map.easeTo({ pitch: 0, bearing: 0, duration: 450 });
+    useIntelStore.getState().setMapPitch(0);
+  };
+
+  const isTilted3d = mapPitch >= 15;
   const topMatches = matchedReceivers.slice(0, 5);
 
   return (
     <div className="relative h-full w-full overflow-hidden" style={{ background: 'var(--desk)' }}>
       <div ref={containerRef} className="h-full w-full" />
 
-      {/* Target Pin & Matched Nearest SDRs HUD Card (anchored bottom-right, clear of LayerControl on left) */}
+      {/* Right-Edge 3D Camera & Street View Control Dock (aligned directly below MapLibre NavigationControl) */}
+      <div
+        className="pointer-events-auto absolute right-2.5 top-[106px] z-20 flex flex-col gap-1"
+        data-testid="map-3d-toolbar"
+      >
+        <button
+          type="button"
+          data-testid="map-3d-toggle"
+          onClick={handleToggle3dPitch}
+          title={
+            isTilted3d
+              ? `Switch to 2D Top-Down (current tilt ${Math.round(mapPitch)}°)`
+              : 'Tilt into 3D Terrain & Extruded Buildings (62°)'
+          }
+          className="flex h-[34px] w-[34px] flex-col items-center justify-center rounded border text-[9px] font-bold font-mono-num shadow-panel backdrop-blur-md transition-colors"
+          style={{
+            background: isTilted3d
+              ? 'var(--gold)'
+              : 'color-mix(in srgb, var(--paper) 94%, transparent)',
+            borderColor: isTilted3d ? 'var(--gold)' : 'var(--rule)',
+            color: isTilted3d ? 'var(--gold-fg)' : 'var(--ink)',
+          }}
+        >
+          <Box className="h-3 w-3" />
+          <span className="leading-none">{isTilted3d ? '2D' : '3D'}</span>
+        </button>
+
+        {isTilted3d && (
+          <button
+            type="button"
+            data-testid="map-reset-tilt-btn"
+            onClick={handleResetNorth2d}
+            title={`Reset pitch (${Math.round(mapPitch)}°) & face North`}
+            className="flex h-[28px] w-[34px] flex-col items-center justify-center rounded border text-[8.5px] font-bold font-mono-num shadow-panel backdrop-blur-md transition-colors hover:border-gold hover:text-gold"
+            style={{
+              background: 'color-mix(in srgb, var(--paper) 94%, transparent)',
+              borderColor: 'var(--rule)',
+              color: 'var(--ink-2)',
+            }}
+          >
+            <Compass className="h-3 w-3" />
+            <span className="leading-none">{Math.round(mapPitch)}°</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          data-testid="map-streetview-btn"
+          onClick={() => setStreetViewPickMode(!streetViewPickMode)}
+          title={
+            streetViewPickMode
+              ? 'Cancel Street View click mode (Esc)'
+              : 'Street View & 360° Ground Imagery — click anywhere on map'
+          }
+          className="flex h-[34px] w-[34px] flex-col items-center justify-center rounded border text-[8.5px] font-bold font-mono-num shadow-panel backdrop-blur-md transition-colors"
+          style={{
+            background: streetViewPickMode
+              ? 'var(--gold)'
+              : 'color-mix(in srgb, var(--paper) 94%, transparent)',
+            borderColor: streetViewPickMode ? 'var(--gold)' : 'var(--rule)',
+            color: streetViewPickMode ? 'var(--gold-fg)' : 'var(--ink)',
+          }}
+        >
+          <Camera className="h-3 w-3" />
+          <span className="leading-none">SV</span>
+        </button>
+      </div>
+
+      {/* Street View Pick Mode Banner */}
+      {streetViewPickMode && (
+        <div
+          data-testid="streetview-pick-banner"
+          className="pointer-events-auto absolute bottom-2.5 left-[264px] z-30 flex items-center gap-2 rounded border px-2.5 py-1 text-[10.5px] font-semibold font-mono-num shadow-panel backdrop-blur-md"
+          style={{
+            background: 'color-mix(in srgb, var(--header-bg) 95%, transparent)',
+            borderColor: 'var(--gold)',
+            color: 'var(--gold)',
+          }}
+        >
+          <Camera className="h-3.5 w-3.5 shrink-0" />
+          <span>Click anywhere on map for Street View &amp; 360° ground imagery</span>
+          <button
+            type="button"
+            onClick={() => setStreetViewPickMode(false)}
+            className="rounded border px-1.5 py-0.5 text-[9.5px] text-ink-2 hover:border-gold hover:text-gold"
+            style={{ borderColor: 'var(--rule)' }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Target Pin & Matched Nearest SDRs HUD Card (anchored bottom-right, clear of LayerControl & 3D control dock) */}
       {targetPin && (
         <div
           data-testid="target-pin-hud"
-          className="pointer-events-auto absolute bottom-14 right-2.5 z-20 flex max-h-[calc(100%-68px)] w-[304px] max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-md border shadow-panel backdrop-blur-md"
+          className="pointer-events-auto absolute bottom-14 right-14 z-20 flex max-h-[calc(100%-68px)] w-[304px] max-w-[calc(100%-72px)] flex-col overflow-hidden rounded-md border shadow-panel backdrop-blur-md"
           style={{
             background: 'color-mix(in srgb, var(--paper) 94%, transparent)',
             borderColor: 'var(--gold)',
           }}
         >
           <div
-            className="flex shrink-0 items-center justify-between border-b px-2.5 py-1.5"
+            className="flex shrink-0 items-center justify-between gap-1 border-b px-2.5 py-1.5"
             style={{ background: 'var(--header-bg)', borderColor: 'var(--rule)' }}
           >
-            <div className="flex items-center gap-1.5">
-              <Crosshair className="h-3.5 w-3.5 text-crimson" />
-              <span className="text-[10.5px] font-bold tracking-wider text-gold font-mono-num">
-                TARGET PIN · {targetPin.lat.toFixed(3)}, {targetPin.lon.toFixed(3)}
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Crosshair className="h-3.5 w-3.5 shrink-0 text-crimson" />
+              <span className="truncate text-[10px] font-bold tracking-wider text-gold font-mono-num">
+                PIN · {targetPin.lat.toFixed(3)}, {targetPin.lon.toFixed(3)}
               </span>
             </div>
-            <button
-              type="button"
-              onClick={clearTargetPin}
-              className="rounded p-0.5 text-muted hover:text-ink"
-              title="Clear target pin"
-              aria-label="Clear target pin"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-testid="pin-3d-view-btn"
+                onClick={() =>
+                  flyToLocation(targetPin.lat, targetPin.lon, 16.0, {
+                    pitch: 66,
+                    enable3d: true,
+                  })
+                }
+                className="rounded border px-1.5 py-0.5 text-[9px] font-bold font-mono-num text-gold hover:border-gold"
+                style={{ borderColor: 'var(--rule)', background: 'var(--paper-alt)' }}
+                title="Fly to 3D Terrain & Buildings view at target pin"
+              >
+                3D
+              </button>
+              <button
+                type="button"
+                data-testid="pin-streetview-btn"
+                onClick={() =>
+                  openStreetView({
+                    lat: targetPin.lat,
+                    lon: targetPin.lon,
+                    label: `Pin ${targetPin.lat.toFixed(3)}, ${targetPin.lon.toFixed(3)}`,
+                    entityType: 'pin',
+                  })
+                }
+                className="rounded border px-1.5 py-0.5 text-[9px] font-bold font-mono-num text-ink-2 hover:border-gold hover:text-gold"
+                style={{ borderColor: 'var(--rule)', background: 'var(--paper-alt)' }}
+                title="Open Street View & 360° ground imagery at target pin"
+              >
+                SV
+              </button>
+              <button
+                type="button"
+                onClick={clearTargetPin}
+                className="rounded p-0.5 text-muted hover:text-ink"
+                title="Clear target pin"
+                aria-label="Clear target pin"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto p-2">
@@ -2308,10 +2977,10 @@ export const TacticalMap: React.FC = () => {
         </div>
       )}
 
-      {/* Active Satellite 90m Orbit Track & SatNOGS Transponders HUD (top-right clear of Target Pin & NavControl) */}
+      {/* Active Satellite 90m Orbit Track & SatNOGS Transponders HUD (top-right clear of Target Pin & right-edge controls) */}
       {activeSatelliteTrackMeta && (
         <div
-          className="pointer-events-auto absolute right-12 top-2.5 z-20 w-[285px] max-w-[calc(100%-24px)] overflow-hidden rounded-md border shadow-panel backdrop-blur-md"
+          className="pointer-events-auto absolute right-14 top-2.5 z-20 w-[285px] max-w-[calc(100%-72px)] overflow-hidden rounded-md border shadow-panel backdrop-blur-md"
           style={{
             background: 'color-mix(in srgb, var(--paper) 94%, transparent)',
             borderColor: '#c084fc',

@@ -64,7 +64,10 @@ export type MapLayerId =
   | 'events'
   | 'satellites'
   | 'cables'
-  | 'intel';
+  | 'intel'
+  | 'terrain3d'
+  | 'buildings3d'
+  | 'models3d';
 
 export interface MapLayerState {
   visible: boolean;
@@ -481,6 +484,66 @@ export interface AircraftAtcResponse {
   vhf_coverage_note: string;
   hf_channels: AircraftAtcHfChannel[];
   best_live_action?: AircraftAtcBestAction | null;
+}
+
+export interface StreetViewTarget {
+  lat: number;
+  lon: number;
+  heading?: number | null;
+  label?: string;
+  entityType?: string;
+}
+
+export interface StreetViewFov {
+  lat: number;
+  lon: number;
+  heading: number;
+  fovDeg: number;
+}
+
+export interface StreetViewPhoto {
+  id: string;
+  provider: 'panoramax' | 'wikimedia' | 'mapillary' | string;
+  lat: number;
+  lon: number;
+  distance_m: number;
+  heading_deg: number | null;
+  is_360: boolean;
+  fov_deg?: number | null;
+  image_url: string;
+  thumb_url: string;
+  captured_at?: string | null;
+  title?: string | null;
+  attribution?: string | null;
+}
+
+export interface StreetViewNearestAirport {
+  icao?: string | null;
+  ident?: string | null;
+  name: string;
+  distance_km: number;
+  elevation_ft?: number | null;
+}
+
+export interface StreetViewExternalLinks {
+  google_street_view: string;
+  mapillary: string;
+  panoramax: string;
+  osm: string;
+}
+
+export interface StreetViewResponse {
+  lat: number;
+  lon: number;
+  heading_deg: number | null;
+  radius_m: number;
+  total: number;
+  photos: StreetViewPhoto[];
+  nearest_airport: StreetViewNearestAirport | null;
+  external_links: StreetViewExternalLinks;
+  sources: Record<string, string>;
+  cached: boolean;
+  utc: string;
 }
 
 export interface StreamReceiverInfo {

@@ -70,11 +70,14 @@ interface QuickPreset {
   passband: Passband;
   desc: string;
   badge?: string;
+  decodeMode?: QuickDecodeMode;
 }
 
 interface PresetCategory {
   id: string;
   title: string;
+  fullWidth?: boolean;
+  note?: string;
   items: readonly QuickPreset[];
 }
 
@@ -172,6 +175,62 @@ const PRESET_CATEGORIES: readonly PresetCategory[] = [
     ],
   },
   {
+    id: 'sat-sstv',
+    title: 'Satellite Imagery / SSTV',
+    items: [
+      {
+        id: 'iss-145m',
+        label: 'ISS ARISS SSTV',
+        freqHz: 145_800_000,
+        mode: 'nbfm',
+        passband: { low: -6000, high: 6000 },
+        desc: 'ISS ARISS Orbital SSTV Downlink (PD120 · VIS 95)',
+        badge: 'PD120',
+        decodeMode: 'sstv',
+      },
+      {
+        id: 'hf-sstv-14230',
+        label: 'HF Global SSTV',
+        freqHz: 14_230_000,
+        mode: 'usb',
+        passband: { low: 200, high: 2900 },
+        desc: '20m Worldwide Amateur SSTV Calling (Martin M1 / Scottie S1)',
+        badge: 'SSTV',
+        decodeMode: 'sstv',
+      },
+      {
+        id: 'noaa-15-apt',
+        label: 'NOAA-15 APT',
+        freqHz: 137_620_000,
+        mode: 'nbfm',
+        passband: { low: -6000, high: 6000 },
+        desc: 'NOAA-15 Polar Weather Satellite APT Downlink (137.620 MHz FM)',
+        badge: 'APT',
+        decodeMode: 'noaa_apt',
+      },
+      {
+        id: 'noaa-18-apt',
+        label: 'NOAA-18 APT',
+        freqHz: 137_912_500,
+        mode: 'nbfm',
+        passband: { low: -6000, high: 6000 },
+        desc: 'NOAA-18 Polar Weather Satellite APT Downlink (137.9125 MHz FM)',
+        badge: 'APT',
+        decodeMode: 'noaa_apt',
+      },
+      {
+        id: 'noaa-19-apt',
+        label: 'NOAA-19 APT',
+        freqHz: 137_100_000,
+        mode: 'nbfm',
+        passband: { low: -6000, high: 6000 },
+        desc: 'NOAA-19 Polar Weather Satellite APT Downlink (137.100 MHz FM)',
+        badge: 'APT',
+        decodeMode: 'noaa_apt',
+      },
+    ],
+  },
+  {
     id: 'space-wideband',
     title: 'Space & Wideband',
     items: [
@@ -201,21 +260,6 @@ const PRESET_CATEGORIES: readonly PresetCategory[] = [
         desc: '6-Meter VHF-Low Amateur DX / Sporadic-E',
         badge: 'Web-888',
       },
-      {
-        id: 'iss-145m',
-        label: 'ISS 145.8M FM',
-        freqHz: 145_800_000,
-        mode: 'nbfm',
-        passband: { low: -6000, high: 6000 },
-        desc: 'ISS Crew Voice & SSTV VHF Downlink',
-        badge: 'VHF',
-      },
-    ],
-  },
-  {
-    id: 'digital-weather',
-    title: 'Digital & Weather',
-    items: [
       {
         id: 'ft8-14074',
         label: '20m FT8 14074',
@@ -247,6 +291,50 @@ const PRESET_CATEGORIES: readonly PresetCategory[] = [
         mode: 'usb',
         passband: { low: 200, high: 2600 },
         desc: 'International Maritime Safety SITOR-B',
+      },
+    ],
+  },
+  {
+    id: 'counter-uas',
+    title: 'Counter-UAS / Drones',
+    fullWidth: true,
+    note: 'UHF/SHF drone RF links require wide-range local SDR hardware — open Decode → Drone for live Mic / SDR / WAV acoustic rotor detection right now.',
+    items: [
+      {
+        id: 'uas-433',
+        label: 'ELRS / MAVLink 433',
+        freqHz: 433_920_000,
+        mode: 'nbfm',
+        passband: { low: -6000, high: 6000 },
+        desc: '433 MHz ISM Drone Control & Telemetry (ExpressLRS 433, SiK, LoRa RC — requires UHF SDR)',
+        badge: 'UHF',
+      },
+      {
+        id: 'uas-915',
+        label: 'Crossfire / ELRS 915',
+        freqHz: 915_000_000,
+        mode: 'nbfm',
+        passband: { low: -6000, high: 6000 },
+        desc: '915 MHz Drone Control & Telemetry (TBS Crossfire, ELRS 900, MAVLink — requires UHF SDR)',
+        badge: 'UHF',
+      },
+      {
+        id: 'uas-2400',
+        label: 'DJI OcuSync / Remote ID',
+        freqHz: 2_440_000_000,
+        mode: 'iq',
+        passband: { low: -5000, high: 5000 },
+        desc: '2.44 GHz Drone C2 / DJI OcuSync / ASTM F3411 Remote ID — requires wideband SDR hardware',
+        badge: '2.4G',
+      },
+      {
+        id: 'uas-5800',
+        label: 'FPV Video VTX 5.8G',
+        freqHz: 5_800_000_000,
+        mode: 'iq',
+        passband: { low: -5000, high: 5000 },
+        desc: '5.80 GHz FPV Video & C2 (Analog Raceband, DJI O3/O4, HDZero — requires 5.8 GHz SDR hardware)',
+        badge: '5.8G',
       },
     ],
   },
@@ -334,6 +422,7 @@ type QuickDecodeMode =
   | 'time_signal'
   | 'wefax'
   | 'sstv'
+  | 'noaa_apt'
   | 'wspr_ft8';
 
 const QUICK_DECODE_MODES: readonly { id: QuickDecodeMode; label: string }[] = [
@@ -345,6 +434,7 @@ const QUICK_DECODE_MODES: readonly { id: QuickDecodeMode; label: string }[] = [
   { id: 'time_signal', label: 'TIME' },
   { id: 'wefax', label: 'WEFAX' },
   { id: 'sstv', label: 'SSTV' },
+  { id: 'noaa_apt', label: 'APT' },
   { id: 'wspr_ft8', label: 'FT8' },
 ];
 
@@ -1349,6 +1439,8 @@ export const SpectrumAnalyzer: React.FC = () => {
         if (m === 'auto') return { language: lang, auto_tune: true };
         if (m === 'voice_stt') return { language: lang };
         if (m === 'rtty') return { auto_tune: true };
+        if (m === 'sstv') return { sstv_mode: 'auto' };
+        if (m === 'noaa_apt') return { false_color: false };
         return {};
       };
       ws.send(
@@ -1673,7 +1765,11 @@ export const SpectrumAnalyzer: React.FC = () => {
               ? { language: quickDecodeSourceLang }
               : quickDecodeMode === 'rtty'
                 ? { auto_tune: true }
-                : {},
+                : quickDecodeMode === 'sstv'
+                  ? { sstv_mode: 'auto' }
+                  : quickDecodeMode === 'noaa_apt'
+                    ? { false_color: false }
+                    : {},
         auto_translate: quickDecodeTranslate,
         target_lang: 'en',
         source_lang: quickDecodeSourceLang,
@@ -1682,7 +1778,7 @@ export const SpectrumAnalyzer: React.FC = () => {
         emit_interval_seconds: 0.75,
       }),
     );
-    ws.send(JSON.stringify({ type: 'reset' }));
+    ws.send(JSON.stringify({ type: 'reset', cmd: 'reset' }));
   }, [quickDecodeOpen, quickDecodeMode, quickDecodeSourceLang, quickDecodeTranslate]);
 
   // Re-sync freq_hz + reset live decoder when user tunes >= 2 kHz to a new station (EiBi lang hint + sticky lock)
@@ -1713,7 +1809,11 @@ export const SpectrumAnalyzer: React.FC = () => {
               ? { language: cfg.sourceLang }
               : cfg.mode === 'rtty'
                 ? { auto_tune: true }
-                : {},
+                : cfg.mode === 'sstv'
+                  ? { sstv_mode: 'auto' }
+                  : cfg.mode === 'noaa_apt'
+                    ? { false_color: false }
+                    : {},
         auto_translate: cfg.translate,
         target_lang: 'en',
         source_lang: cfg.sourceLang,
@@ -1996,6 +2096,9 @@ export const SpectrumAnalyzer: React.FC = () => {
         passband: preset.passband,
         reason: preset.label,
       });
+      if (preset.decodeMode) {
+        requestQuickDecode(preset.decodeMode, { autoTranslate: false });
+      }
       if (res.switched) {
         flashNotice(
           `Switching SDR for ${preset.label} (${formatFrequency(preset.freqHz, 2)})…`,
@@ -3032,12 +3135,20 @@ export const SpectrumAnalyzer: React.FC = () => {
             {PRESET_CATEGORIES.map((cat) => (
               <div
                 key={cat.id}
-                className="rounded border border-rule bg-desk p-1 space-y-0.5"
+                className={`rounded border border-rule bg-desk p-1 space-y-0.5 ${
+                  cat.fullWidth ? 'sm:col-span-2' : ''
+                }`}
               >
                 <div className="text-[9px] font-bold uppercase tracking-wider text-gold font-mono-num px-1">
                   {cat.title}
                 </div>
-                <div className="space-y-0.5">
+                <div
+                  className={
+                    cat.fullWidth
+                      ? 'grid grid-cols-1 sm:grid-cols-2 gap-x-2 gap-y-0.5'
+                      : 'space-y-0.5'
+                  }
+                >
                   {cat.items.map((p) => {
                     const active = Math.abs(tunedFreqHz - p.freqHz) < 500;
                     return (
@@ -3073,6 +3184,11 @@ export const SpectrumAnalyzer: React.FC = () => {
                     );
                   })}
                 </div>
+                {cat.note && (
+                  <div className="px-1 pt-0.5 text-[9px] font-sans text-muted leading-snug">
+                    {cat.note}
+                  </div>
+                )}
               </div>
             ))}
           </div>

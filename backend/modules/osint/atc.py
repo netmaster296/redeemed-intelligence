@@ -14,7 +14,7 @@ import httpx
 
 from backend.core.geo import haversine_km, solar_position
 from backend.database import get_cache, set_cache
-from backend.modules.osint import DEFAULT_HTTP_HEADERS, is_valid_coord, safe_float, utc_now_iso
+from backend.modules.osint import DEFAULT_HTTP_HEADERS, is_valid_coord, safe_float, safe_int, utc_now_iso
 from backend.modules.rf.catalog import fetch_all_receivers, receiver_covers_frequency
 
 logger = logging.getLogger("redeemed.osint.atc")
@@ -22,7 +22,7 @@ logger = logging.getLogger("redeemed.osint.atc")
 OURAIRPORTS_AIRPORTS_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv"
 OURAIRPORTS_FREQS_URL = "https://davidmegginson.github.io/ourairports-data/airport-frequencies.csv"
 
-OURAIRPORTS_CACHE_KEY = "osint:atc:ourairports_v1"
+OURAIRPORTS_CACHE_KEY = "osint:atc:ourairports_v2"
 OURAIRPORTS_CACHE_TTL_SECONDS = 86400.0  # 24 hours
 
 _GRID_DEG = 2.0
@@ -260,6 +260,7 @@ async def load_ourairports_catalog(*, force_refresh: bool = False) -> tuple[list
                     "airport_type": ap_type,
                     "lat": round(lat, 6),
                     "lon": round(lon, 6),
+                    "elevation_ft": safe_int(row.get("elevation_ft")),
                     "municipality": (row.get("municipality") or "").strip(),
                     "country": (row.get("iso_country") or "").strip().upper(),
                     "frequencies": f_list[:14],
@@ -319,6 +320,45 @@ def _find_nearby_airports(
 
     hits.sort(key=lambda pair: pair[0])
     return hits
+
+
+async def find_cached_nearest_airport(
+    lat: float,
+    lon: float,
+    *,
+    max_km: float = 15.0,
+) -> dict[str, Any] | None:
+    """Return nearest airport within max_km using in-memory or cached OurAirports grid without blocking on network."""
+    global _MEM_AIRPORTS, _MEM_GRID, _MEM_LOADED_AT, _MEM_SOURCE_INFO
+
+    grid = _MEM_GRID
+    if grid is None:
+        cached = await get_cache(OURAIRPORTS_CACHE_KEY, allow_expired=True)
+        if not (isinstance(cached, dict) and isinstance(cached.get("airports"), list) and cached["airports"]):
+            cached = await get_cache("osint:atc:ourairports_v1", allow_expired=True)
+        if isinstance(cached, dict) and isinstance(cached.get("airports"), list) and cached["airports"]:
+            _MEM_AIRPORTS = cached["airports"]
+            _MEM_GRID = _build_spatial_grid(_MEM_AIRPORTS)
+            _MEM_LOADED_AT = cached.get("updated_at") or utc_now_iso()
+            grid = _MEM_GRID
+
+    if not grid:
+        return None
+
+    hits = _find_nearby_airports(grid, lat, lon, max_km)
+    if not hits:
+        return None
+    best = _select_best_airport(hits, preferred_kinds={"TWR", "APP", "CTAF"}, prefer_major=False)
+    if best is None:
+        return None
+    dist_km, ap = best
+    return {
+        "icao": ap.get("icao") or ap["ident"],
+        "ident": ap["ident"],
+        "name": ap["name"],
+        "distance_km": round(dist_km, 2),
+        "elevation_ft": ap.get("elevation_ft"),
+    }
 
 
 def _select_best_airport(

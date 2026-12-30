@@ -4,6 +4,7 @@ import { CommandHeader } from './components/layout/CommandHeader';
 import { DomainBlueprintBanner } from './components/layout/DomainBlueprintBanner';
 import { DomainRail } from './components/layout/DomainRail';
 import { LayerControl } from './components/map/LayerControl';
+import { StreetViewPanel } from './components/map/StreetViewPanel';
 import { TacticalMap } from './components/map/TacticalMap';
 import { HelpModal } from './components/modals/HelpModal';
 import { InterceptLogModal } from './components/modals/InterceptLogModal';
@@ -186,6 +187,10 @@ export function App() {
           st.setSettingsOpen(false);
         } else if (st.interceptLogOpen) {
           st.setInterceptLogOpen(false);
+        } else if (st.streetViewPickMode) {
+          st.setStreetViewPickMode(false);
+        } else if (st.streetViewTarget) {
+          st.closeStreetView();
         }
         return;
       }
@@ -282,6 +287,7 @@ export function App() {
             >
               <TacticalMap />
               <LayerControl />
+              <StreetViewPanel />
               <DomainBlueprintBanner />
             </div>
           )}
