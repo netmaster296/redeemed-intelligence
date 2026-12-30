@@ -312,11 +312,17 @@ export interface IntelStoreState {
   mapFlyTarget: MapFlyTarget | null;
 
   // Actions (LOCKED CONTRACT + Shell helpers)
-  tuneToReceiver: (rx: SdrReceiver, freqHz?: number, mode?: DemodMode) => void;
+  tuneToReceiver: (
+    rx: SdrReceiver,
+    freqHz?: number,
+    mode?: DemodMode,
+    passband?: Passband,
+  ) => void;
   startAutoConnect: (
     candidates: SdrReceiver[],
     freqHz?: number,
     mode?: DemodMode,
+    passband?: Passband,
   ) => boolean;
   advanceAutoConnect: (reason?: string) => boolean;
   clearAutoConnect: () => void;
@@ -325,6 +331,7 @@ export interface IntelStoreState {
     lon: number,
     freqHz?: number,
     mode?: DemodMode,
+    passband?: Passband,
   ) => Promise<boolean>;
   startSimulatedStream: (freqHz?: number, mode?: DemodMode) => void;
   disconnectStream: () => void;
@@ -477,7 +484,7 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
   mapCenter: { lat: 26, lon: 10 },
   mapFlyTarget: null,
 
-  tuneToReceiver: (rx, freqHz, mode) => {
+  tuneToReceiver: (rx, freqHz, mode, passband) => {
     const cur = get();
     const defaultRxFreq =
       10_000_000 >= rx.freq_min_hz && 10_000_000 <= rx.freq_max_hz
@@ -490,8 +497,11 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
           ? cur.tunedFreqHz
           : defaultRxFreq;
     const nextMode = mode ?? cur.demodMode;
-    const nextPassband =
-      mode !== undefined ? { ...DEFAULT_PASSBANDS[mode] } : cur.passband;
+    const nextPassband = passband
+      ? { low: Math.round(passband.low), high: Math.round(passband.high) }
+      : mode !== undefined
+        ? { ...DEFAULT_PASSBANDS[mode] }
+        : cur.passband;
 
     // Both 'kiwisdr' and 'web888' speak the KiwiSDR protocol -> driver: 'kiwi'
     set({
@@ -511,7 +521,7 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
     });
   },
 
-  startAutoConnect: (candidates, freqHz, mode) => {
+  startAutoConnect: (candidates, freqHz, mode, passband) => {
     const deduped: SdrReceiver[] = [];
     const seen = new Set<string>();
     for (const rx of candidates) {
@@ -537,8 +547,11 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
           ? cur.tunedFreqHz
           : defaultRxFreq;
     const nextMode = mode ?? cur.demodMode;
-    const nextPassband =
-      mode !== undefined ? { ...DEFAULT_PASSBANDS[mode] } : cur.passband;
+    const nextPassband = passband
+      ? { low: Math.round(passband.low), high: Math.round(passband.high) }
+      : mode !== undefined
+        ? { ...DEFAULT_PASSBANDS[mode] }
+        : cur.passband;
 
     set({
       selectedReceiver: first,
@@ -600,19 +613,24 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
 
   clearAutoConnect: () => set({ autoConnectQueue: [], autoConnectProgress: null }),
 
-  pinAndAutoConnect: async (lat, lon, freqHz, mode) => {
+  pinAndAutoConnect: async (lat, lon, freqHz, mode, passband) => {
     const cur = get();
     const targetFreq =
       freqHz !== undefined
         ? Math.max(3, Math.min(300_000_000_000, Math.round(freqHz)))
         : cur.tunedFreqHz;
     const targetMode = mode ?? cur.demodMode;
+    const targetPassband = passband
+      ? { low: Math.round(passband.low), high: Math.round(passband.high) }
+      : mode !== undefined
+        ? { ...DEFAULT_PASSBANDS[mode] }
+        : cur.passband;
 
     set({
       targetPin: { lat, lon },
       tunedFreqHz: targetFreq,
       demodMode: targetMode,
-      ...(mode !== undefined ? { passband: { ...DEFAULT_PASSBANDS[mode] } } : {}),
+      passband: targetPassband,
     });
 
     cancelPendingFreqMatch();
@@ -637,7 +655,7 @@ export const useIntelStore = create<IntelStoreState>((set, get) => ({
     if (candidates.length === 0) {
       return false;
     }
-    return get().startAutoConnect(candidates, targetFreq, targetMode);
+    return get().startAutoConnect(candidates, targetFreq, targetMode, targetPassband);
   },
 
   startSimulatedStream: (freqHz, mode) => {

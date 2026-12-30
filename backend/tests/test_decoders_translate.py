@@ -63,8 +63,10 @@ from backend.modules.decoders.advanced_decoders import (
 from backend.modules.decoders.dsp_decoders import (
     CTCSS_TONES,
     StreamingDecoderSession,
+    _synth_cpfsk,
     classify_signal,
     decode_afsk1200,
+    decode_audio,
     decode_ctcss,
     decode_cw,
     decode_dtmf,
@@ -168,6 +170,126 @@ def test_rtty_baudot_exact_roundtrip_modes_and_figs() -> None:
     )
     res_75_inv = decode_rtty(pcm_75_inv, sample_rate=12000, baud=75.0, shift_hz=850.0, inverted=True)
     assert res_75_inv["text"] == "NAVY RTTY 75", f"RTTY 75/850 inverted mismatch: {res_75_inv}"
+
+
+def test_rtty_adaptive_auto_tune_and_encrypted_sync_detector() -> None:
+    """Adaptive self-tuning RTTY discovers baud/shift/polarity with ZERO hints & flags encrypted military FSK."""
+    import time as _time
+
+    # Test 1: DWD German Weather 50 baud / 450 Hz / inverted=True with ZERO hints
+    dwd_msg = "CQ DWD WEATHER 1014 HPA"
+    pcm_dwd = encode_rtty(
+        dwd_msg,
+        sample_rate=12000,
+        baud=50.0,
+        shift_hz=450.0,
+        mark_hz=2125.0,
+        inverted=True,
+    )
+    t0 = _time.perf_counter()
+    res_dwd = decode_rtty(pcm_dwd, sample_rate=12000, auto_tune=True)
+    elapsed_dwd = _time.perf_counter() - t0
+    assert res_dwd["auto_tuned"] is True, res_dwd
+    assert res_dwd["baud"] == 50.0, res_dwd
+    assert res_dwd["shift_hz"] == 450.0, res_dwd
+    assert res_dwd["inverted"] is True, res_dwd
+    assert res_dwd["text"] == dwd_msg, res_dwd
+    assert res_dwd["likely_encrypted_or_sync"] is False, res_dwd
+    assert res_dwd["framing_error_rate"] < 0.05, res_dwd
+    assert res_dwd["recommended_params"] == {"baud": 50.0, "shift_hz": 450.0, "inverted": True}
+    assert "50 bd" in (res_dwd["auto_tune_note"] or "") and "450 Hz" in (res_dwd["auto_tune_note"] or "")
+    assert "INV" in (res_dwd["auto_tune_note"] or "")
+    assert elapsed_dwd < 0.20, f"Adaptive RTTY grid search too slow: {elapsed_dwd * 1000:.1f} ms"
+
+    # Also prove DWD 50/450/inv auto-tune survives realistic 14 dB HF AWGN
+    pcm_dwd_noisy = encode_rtty(
+        dwd_msg,
+        sample_rate=12000,
+        baud=50.0,
+        shift_hz=450.0,
+        mark_hz=1950.0,
+        inverted=True,
+        snr_db=14.0,
+    )
+    res_dwd_noisy = decode_rtty(pcm_dwd_noisy, sample_rate=12000, auto_tune=True)
+    assert res_dwd_noisy["baud"] == 50.0 and res_dwd_noisy["shift_hz"] in (425.0, 450.0)
+    assert res_dwd_noisy["inverted"] is True and res_dwd_noisy["text"] == dwd_msg
+
+    # Test 2: Navy RTTY 75 baud / 850 Hz / normal with ZERO hints (plus AUTO classifier dispatch!)
+    navy_msg = "NAVY RTTY 75 TEST"
+    pcm_navy = encode_rtty(
+        navy_msg,
+        sample_rate=12000,
+        baud=75.0,
+        shift_hz=850.0,
+        mark_hz=2125.0,
+        inverted=False,
+    )
+    res_navy = decode_rtty(pcm_navy, sample_rate=12000, auto_tune=True)
+    assert res_navy["auto_tuned"] is True, res_navy
+    assert res_navy["baud"] == 75.0, res_navy
+    assert res_navy["shift_hz"] == 850.0, res_navy
+    assert res_navy["inverted"] is False, res_navy
+    assert res_navy["text"] == navy_msg, res_navy
+    assert res_navy["likely_encrypted_or_sync"] is False, res_navy
+    assert res_navy["recommended_params"] == {"baud": 75.0, "shift_hz": 850.0, "inverted": False}
+    assert "75 bd" in (res_navy["auto_tune_note"] or "") and "850 Hz" in (res_navy["auto_tune_note"] or "")
+    assert "NORM" in (res_navy["auto_tune_note"] or "")
+
+    # Verify AUTO mode classifies 1275/2125 Hz 850-shift RTTY cleanly as RTTY (NOT Bell 202 AFSK!) and auto-decodes it
+    auto_navy = decode_audio(pcm_navy, sample_rate=12000, mode="auto")
+    assert auto_navy["mode"] == "rtty", auto_navy["classification"]
+    assert auto_navy["decoded_text"] == navy_msg
+    assert auto_navy["metadata"]["auto_tuned"] is True
+    assert auto_navy["metadata"]["recommended_params"] == {"baud": 75.0, "shift_hz": 850.0, "inverted": False}
+
+    # Test 3: Strong random synchronous 75 baud / 850 Hz encrypted-style military FSK (no UART framing)
+    rng = np.random.default_rng(4481)
+    bit_s = 1.0 / 75.0
+    sync_bits = [(int(b), bit_s) for b in rng.integers(0, 2, size=240)]
+    sig_enc = _synth_cpfsk(sync_bits, sample_rate=12000, mark_hz=2400.0, space_hz=1550.0)
+    pcm_enc = np.clip(sig_enc * 22000.0, -32767, 32767).astype("<i2")
+
+    res_enc = decode_rtty(pcm_enc, sample_rate=12000, auto_tune=True)
+    assert res_enc["auto_tuned"] is True, res_enc
+    assert res_enc["shift_hz"] == 850.0, res_enc
+    assert res_enc["baud"] == 75.0, res_enc
+    assert res_enc["likely_encrypted_or_sync"] is True, res_enc
+    assert res_enc["text"] == "", f"Encrypted military FSK should not emit garbled Baudot: {res_enc}"
+    note_low = (res_enc["auto_tune_note"] or "").lower()
+    assert "encrypted" in note_low or "synchronous" in note_low, res_enc
+    assert "75 bd" in (res_enc["auto_tune_note"] or "") and "850 Hz" in (res_enc["auto_tune_note"] or "")
+    assert res_enc["recommended_params"]["shift_hz"] == 850.0
+    assert res_enc["recommended_params"]["baud"] == 75.0
+
+    # Verify StreamingDecoderSession surfaces adaptive auto_tune + encrypted metadata cleanly
+    sess = StreamingDecoderSession(
+        mode="rtty",
+        sample_rate=12000,
+        params={"auto_tune": True},
+        emit_interval_seconds=0.8,
+    )
+    upd_enc = sess.feed(pcm_enc, force=True)
+    assert upd_enc is not None
+    assert upd_enc["metadata"]["auto_tuned"] is True
+    assert upd_enc["metadata"]["likely_encrypted_or_sync"] is True
+    assert upd_enc["metadata"]["recommended_params"]["shift_hz"] == 850.0
+
+    # Test 4: Verify `recommended_params` exposed cleanly across CW, PSK31, Time Signal, and WSPR/FT8
+    cw_rec = decode_cw(encode_cw("CQ DE RINTEL", tone_hz=720.0, wpm=20.0), 12000)["recommended_params"]
+    assert abs(cw_rec["tone_hz"] - 720.0) < 6.0 and abs(cw_rec["wpm"] - 20.0) < 2.0
+
+    psk_rec = decode_psk31(encode_psk31("HELLO", carrier_hz=1180.0), 12000)["recommended_params"]
+    assert abs(psk_rec["carrier_hz"] - 1180.0) < 3.0
+
+    chu_res = decode_time_signal(encode_chu(day_of_year=185, hour=14, minute=32, second=35), 12000, standard="auto")
+    assert chu_res["recommended_params"] == {"standard": "chu"}
+
+    ft8_res = decode_wspr_ft8(encode_ft8_sync(base_freq_hz=1200.0, mode="ft8"), 12000, submode="auto")
+    assert ft8_res["recommended_params"] == {"submode": "ft8"}
+
+    wspr_res = decode_wspr_ft8(encode_wspr_sync(base_freq_hz=1500.0, num_symbols=30), 12000, submode="wspr")
+    assert wspr_res["recommended_params"] == {"submode": "wspr"}
 
 
 def test_navtex_sitor_b_exact_roundtrip_and_fec_recovery() -> None:
@@ -1197,6 +1319,8 @@ def test_fastapi_decoders_http_and_websocket_endpoints() -> None:
     modes_data = r_modes.json()
     assert modes_data["voice_stt"]["available"] is True
     assert modes_data["voice_stt"]["engine"] == "faster-whisper"
+    rtty_mode_entry = next(m for m in modes_data["builtin_decoders"] if m["id"] == "rtty")
+    assert rtty_mode_entry["default_params"]["auto_tune"] is True
     builtin_ids = {m["id"] for m in modes_data["builtin_decoders"]}
     assert {
         "auto",
@@ -1262,6 +1386,23 @@ def test_fastapi_decoders_http_and_websocket_endpoints() -> None:
     assert dec_body["decoded_text"] == "HOLA MUNDO"
     assert dec_body["classification"]["classification"] == "CW"
     assert dec_body["translated_text"] and "hello" in dec_body["translated_text"].lower()
+
+    # POST /api/decoders/decode with RTTY 50/450/INV and default auto_tune -> recovers exact text + recommended_params!
+    pcm_rtty_http = encode_rtty("CQ DWD WEATHER 1014 HPA", sample_rate=12000, baud=50.0, shift_hz=450.0, inverted=True)
+    r_rtty = client.post(
+        "/api/decoders/decode",
+        json={
+            "audio_b64": base64.b64encode(pcm_rtty_http.tobytes()).decode("ascii"),
+            "sample_rate": 12000,
+            "mode": "rtty",
+            "params": {"auto_tune": True},
+        },
+    )
+    assert r_rtty.status_code == 200, r_rtty.text
+    rtty_body = r_rtty.json()
+    assert rtty_body["decoded_text"] == "CQ DWD WEATHER 1014 HPA"
+    assert rtty_body["metadata"]["auto_tuned"] is True
+    assert rtty_body["metadata"]["recommended_params"] == {"baud": 50.0, "shift_hz": 450.0, "inverted": True}
 
     # POST /api/translate, /api/translate/batch, /api/translate/languages
     assert client.get("/api/translate/languages").json()["total"] >= 50

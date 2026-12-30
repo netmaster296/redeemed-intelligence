@@ -8,10 +8,12 @@ import {
   formatFrequency,
   formatReceiverTypeLabel,
   normalizeOsintDemodMode,
+  type AircraftAtcResponse,
   type BaseMapStyle,
   type GeoJSONFeatureCollection,
   type MapLayerId,
   type MapLayerState,
+  type Passband,
   type SdrReceiver,
 } from '../../types/rf';
 import {
@@ -622,18 +624,24 @@ export const TacticalMap: React.FC = () => {
       accentColor: string,
       rows: [string, string][],
       lngLat: [number, number],
-      actions?: { label: string; primary?: boolean; onClick?: () => void; href?: string }[],
+      actions?: {
+        label: string;
+        primary?: boolean;
+        onClick?: () => void | boolean | Promise<void | boolean>;
+        href?: string;
+      }[],
     ) => {
       if (popupRef.current) popupRef.current.remove();
       const root = document.createElement('div');
       root.style.minWidth = '230px';
-      root.style.maxWidth = '300px';
+      root.style.maxWidth = '310px';
 
       const header = document.createElement('div');
       header.style.display = 'flex';
       header.style.alignItems = 'center';
       header.style.justifyContent = 'space-between';
       header.style.gap = '8px';
+      header.style.paddingRight = '22px';
       header.style.marginBottom = '5px';
 
       const title = document.createElement('div');
@@ -680,6 +688,12 @@ export const TacticalMap: React.FC = () => {
       }
       root.appendChild(meta);
 
+      const statusNote = document.createElement('div');
+      statusNote.style.display = 'none';
+      statusNote.style.fontSize = '10px';
+      statusNote.style.fontFamily = 'var(--mono)';
+      statusNote.style.marginTop = '5px';
+
       if (actions && actions.length > 0) {
         const bar = document.createElement('div');
         bar.style.display = 'flex';
@@ -702,6 +716,7 @@ export const TacticalMap: React.FC = () => {
             a.style.padding = '4px 8px';
             a.style.borderRadius = '4px';
             a.style.textDecoration = 'none';
+            a.addEventListener('click', (ev) => ev.stopPropagation());
             bar.appendChild(a);
           } else if (act.onClick) {
             const btn = document.createElement('button');
@@ -716,20 +731,599 @@ export const TacticalMap: React.FC = () => {
             btn.style.padding = '5px 8px';
             btn.style.borderRadius = '4px';
             btn.style.cursor = 'pointer';
-            btn.addEventListener('click', () => {
-              act.onClick?.();
-              popupRef.current?.remove();
+            btn.addEventListener('click', async (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const orig = act.label;
+              btn.disabled = true;
+              btn.textContent = 'Connecting…';
+              try {
+                const res = await act.onClick?.();
+                if (res === false) {
+                  btn.disabled = false;
+                  btn.textContent = orig;
+                  statusNote.style.display = 'block';
+                  statusNote.style.color = 'var(--crimson)';
+                  statusNote.textContent = 'No live public SDR covers this frequency right now.';
+                  return;
+                }
+                popupRef.current?.remove();
+              } catch {
+                btn.disabled = false;
+                btn.textContent = orig;
+                statusNote.style.display = 'block';
+                statusNote.style.color = 'var(--crimson)';
+                statusNote.textContent = 'Action failed — check backend connection.';
+              }
             });
             bar.appendChild(btn);
           }
         }
         root.appendChild(bar);
+        root.appendChild(statusNote);
       }
 
-      popupRef.current = new maplibregl.Popup({ closeButton: true, maxWidth: '320px' })
+      popupRef.current = new maplibregl.Popup({ closeButton: true, maxWidth: '330px' })
         .setLngLat(lngLat)
         .setDOMContent(root)
         .addTo(map);
+    };
+
+    const openAircraftAtcPopup = (
+      p: Record<string, unknown>,
+      coords: [number, number],
+    ) => {
+      if (popupRef.current) popupRef.current.remove();
+
+      const isMil = Boolean(p.is_military);
+      const callsign = String(p.callsign || p.registration || p.hex || 'Aircraft');
+      const altNum =
+        p.on_ground
+          ? 0
+          : p.altitude_ft !== undefined && p.altitude_ft !== null
+            ? Number(p.altitude_ft)
+            : null;
+      const altLabel = p.on_ground
+        ? 'GROUND'
+        : altNum !== null && Number.isFinite(altNum)
+          ? altNum >= 18_000
+            ? `FL${Math.round(altNum / 100)} (${altNum.toLocaleString()} ft)`
+            : `${altNum.toLocaleString()} ft`
+          : '';
+
+      const mapH = map.getContainer().clientHeight || 480;
+      const maxPopupH = Math.min(315, Math.max(200, mapH - 54));
+
+      const root = document.createElement('div');
+      root.setAttribute('data-testid', 'aircraft-popup');
+      root.style.minWidth = '278px';
+      root.style.maxWidth = '335px';
+      root.style.maxHeight = `${maxPopupH}px`;
+      root.style.overflowY = 'auto';
+      root.style.paddingRight = '2px';
+
+      // Header (padded right so MIL/CIVIL badge never touches MapLibre's × close button)
+      const header = document.createElement('div');
+      header.style.display = 'flex';
+      header.style.alignItems = 'center';
+      header.style.justifyContent = 'space-between';
+      header.style.gap = '8px';
+      header.style.paddingRight = '22px';
+      header.style.marginBottom = '4px';
+
+      const title = document.createElement('div');
+      title.textContent = callsign;
+      title.style.fontWeight = '700';
+      title.style.fontSize = '12.5px';
+      title.style.color = 'var(--ink)';
+      title.style.fontFamily = 'var(--mono)';
+      header.appendChild(title);
+
+      const badge = document.createElement('span');
+      badge.textContent = isMil ? 'MIL ADS-B' : 'CIVIL ADS-B';
+      badge.style.fontSize = '9px';
+      badge.style.fontWeight = '700';
+      badge.style.padding = '1px 5px';
+      badge.style.borderRadius = '3px';
+      badge.style.fontFamily = 'var(--mono)';
+      badge.style.flexShrink = '0';
+      badge.style.background = 'var(--paper-alt)';
+      badge.style.color = isMil ? '#f06e67' : '#7dd3fc';
+      badge.style.border = `1px solid ${isMil ? '#f06e67' : '#7dd3fc'}`;
+      header.appendChild(badge);
+      root.appendChild(header);
+
+      // Compact 2-row aircraft telemetry strip (saves vertical room in Split View)
+      const meta = document.createElement('div');
+      meta.style.fontSize = '9.5px';
+      meta.style.color = 'var(--ink-2)';
+      meta.style.fontFamily = 'var(--mono)';
+      meta.style.display = 'flex';
+      meta.style.flexDirection = 'column';
+      meta.style.gap = '1px';
+      meta.style.marginBottom = '5px';
+
+      const line1Parts = [
+        p.aircraft_type ? String(p.aircraft_type) : '',
+        p.desc ? String(p.desc) : '',
+        p.registration && String(p.registration) !== callsign ? String(p.registration) : '',
+        p.hex ? String(p.hex).toUpperCase() : '',
+      ].filter(Boolean);
+      if (line1Parts.length > 0) {
+        const l1 = document.createElement('div');
+        l1.textContent = line1Parts.join(' · ');
+        l1.style.color = 'var(--muted)';
+        l1.style.overflow = 'hidden';
+        l1.style.textOverflow = 'ellipsis';
+        l1.style.whiteSpace = 'nowrap';
+        meta.appendChild(l1);
+      }
+
+      const line2Parts = [
+        altLabel,
+        p.speed_kt !== undefined && p.speed_kt !== null ? `${p.speed_kt} kt` : '',
+        p.heading_deg !== undefined && p.heading_deg !== null
+          ? `${Math.round(Number(p.heading_deg))}°`
+          : '',
+        p.squawk ? `SQK ${p.squawk}` : '',
+        p.emergency && String(p.emergency) !== 'none' ? `ALERT: ${String(p.emergency)}` : '',
+      ].filter(Boolean);
+      if (line2Parts.length > 0) {
+        const l2 = document.createElement('div');
+        l2.textContent = line2Parts.join(' · ');
+        l2.style.color = 'var(--ink-2)';
+        meta.appendChild(l2);
+      }
+      root.appendChild(meta);
+
+      // Dynamic ATC Sector container (hydrated live via /api/osint/aircraft/atc)
+      const atcBox = document.createElement('div');
+      atcBox.setAttribute('data-testid', 'aircraft-atc-panel');
+      atcBox.style.borderTop = '1px solid var(--rule)';
+      atcBox.style.paddingTop = '5px';
+      atcBox.style.display = 'flex';
+      atcBox.style.flexDirection = 'column';
+      atcBox.style.gap = '4px';
+
+      const loadingEl = document.createElement('div');
+      loadingEl.textContent = 'Detecting active ATC sector & VHF LOS coverage…';
+      loadingEl.style.fontSize = '10px';
+      loadingEl.style.fontFamily = 'var(--mono)';
+      loadingEl.style.color = 'var(--gold)';
+      loadingEl.style.padding = '3px 0';
+      atcBox.appendChild(loadingEl);
+      root.appendChild(atcBox);
+
+      const statusBanner = document.createElement('div');
+      statusBanner.setAttribute('data-testid', 'aircraft-atc-status');
+      statusBanner.style.display = 'none';
+      statusBanner.style.fontSize = '9.5px';
+      statusBanner.style.fontFamily = 'var(--mono)';
+      statusBanner.style.padding = '3px 6px';
+      statusBanner.style.borderRadius = '4px';
+      statusBanner.style.marginTop = '4px';
+      root.appendChild(statusBanner);
+
+      const keepPopupInViewport = () => {
+        window.requestAnimationFrame(() => {
+          if (aborted) return;
+          const popEl = popup.getElement();
+          const mapEl = map.getContainer();
+          if (!popEl || !mapEl) return;
+          const pRect = popEl.getBoundingClientRect();
+          const mRect = mapEl.getBoundingClientRect();
+          let dx = 0;
+          let dy = 0;
+          const pad = 10;
+          if (pRect.bottom > mRect.bottom - pad) {
+            dy = pRect.bottom - (mRect.bottom - pad);
+          } else if (pRect.top < mRect.top + pad) {
+            dy = pRect.top - (mRect.top + pad);
+          }
+          if (pRect.right > mRect.right - pad) {
+            dx = pRect.right - (mRect.right - pad);
+          } else if (pRect.left < mRect.left + pad) {
+            dx = pRect.left - (mRect.left + pad);
+          }
+          if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+            map.panBy([dx, dy], { duration: 120 });
+          }
+        });
+      };
+
+      const showStatus = (text: string, kind: 'info' | 'ok' | 'err') => {
+        statusBanner.style.display = 'block';
+        statusBanner.textContent = text;
+        if (kind === 'ok') {
+          statusBanner.style.background = 'var(--forest-bg)';
+          statusBanner.style.color = 'var(--forest)';
+          statusBanner.style.border = '1px solid var(--forest)';
+        } else if (kind === 'err') {
+          statusBanner.style.background = 'var(--crimson-bg)';
+          statusBanner.style.color = 'var(--crimson)';
+          statusBanner.style.border = '1px solid var(--crimson)';
+        } else {
+          statusBanner.style.background = 'var(--paper-alt)';
+          statusBanner.style.color = 'var(--gold)';
+          statusBanner.style.border = '1px solid var(--rule)';
+        }
+        root.scrollTop = root.scrollHeight;
+      };
+
+      const popup = new maplibregl.Popup({
+        closeButton: true,
+        focusAfterOpen: false,
+        maxWidth: '355px',
+      })
+        .setLngLat(coords)
+        .setDOMContent(root)
+        .addTo(map);
+      popupRef.current = popup;
+
+      let aborted = false;
+      popup.on('close', () => {
+        aborted = true;
+      });
+
+      const tuneVhfChannel = (
+        atc: AircraftAtcResponse,
+        freqHz: number,
+        label: string,
+        passband?: Passband,
+      ) => {
+        const st = useIntelStore.getState();
+        const vhfReceivers = atc.vhf_sdrs.map((item) => item.receiver);
+        if (vhfReceivers.length === 0) {
+          showStatus('No live VHF SDR in line-of-sight range.', 'err');
+          return;
+        }
+        const pb = passband ?? { low: -4000, high: 4000 };
+        void st.setTargetPin(coords[1], coords[0]);
+        if (vhfReceivers.length === 1) {
+          st.tuneToReceiver(vhfReceivers[0], freqHz, 'am', pb);
+        } else {
+          st.startAutoConnect(vhfReceivers, freqHz, 'am', pb);
+        }
+        st.requestQuickDecode('auto', { autoTranslate: true });
+        showStatus(
+          `✓ Live VHF ATC: ${label} via ${vhfReceivers[0].name} (AUTO decode ON)`,
+          'ok',
+        );
+      };
+
+      const tuneHfChannel = async (
+        freqHz: number,
+        modeRaw: string,
+        label: string,
+        passband: Passband | undefined,
+        btn: HTMLButtonElement,
+      ) => {
+        const origText = btn.textContent ?? label;
+        btn.disabled = true;
+        btn.textContent = 'Connecting nearest drop-free HF SDR…';
+        showStatus(`Matching nearest drop-free Web-888 for ${label}…`, 'info');
+        const mode = normalizeOsintDemodMode(modeRaw || 'usb');
+        const pb = passband ?? { low: 150, high: 2850 };
+        try {
+          const st = useIntelStore.getState();
+          const ok = await st.pinAndAutoConnect(coords[1], coords[0], freqHz, mode, pb);
+          if (aborted) return;
+          if (ok) {
+            st.requestQuickDecode('voice_stt', { autoTranslate: true });
+            btn.textContent = `✓ ${origText}`;
+            btn.style.background = 'var(--forest-bg)';
+            btn.style.color = 'var(--forest)';
+            btn.style.border = '1px solid var(--forest)';
+            btn.disabled = false;
+            showStatus(
+              `✓ Connected HF ATC: ${(freqHz / 1e6).toFixed(3)} MHz ${mode.toUpperCase()} (Voice STT ON)`,
+              'ok',
+            );
+          } else {
+            btn.disabled = false;
+            btn.textContent = origText;
+            showStatus('No online HF SDR currently available for this channel.', 'err');
+          }
+        } catch {
+          if (aborted) return;
+          btn.disabled = false;
+          btn.textContent = origText;
+          showStatus('Failed to start HF ATC connection.', 'err');
+        }
+      };
+
+      const renderAtc = (atc: AircraftAtcResponse) => {
+        atcBox.innerHTML = '';
+
+        // 1. Sector Phase & Facility Header
+        const sectorCard = document.createElement('div');
+        sectorCard.style.background = 'var(--paper-alt)';
+        sectorCard.style.border = '1px solid var(--rule)';
+        sectorCard.style.borderRadius = '4px';
+        sectorCard.style.padding = '5px 7px';
+
+        const tagRow = document.createElement('div');
+        tagRow.style.display = 'flex';
+        tagRow.style.alignItems = 'center';
+        tagRow.style.justifyContent = 'space-between';
+        tagRow.style.gap = '4px';
+        tagRow.style.flexWrap = 'wrap';
+
+        const phaseBadge = document.createElement('span');
+        phaseBadge.setAttribute('data-testid', 'atc-phase-badge');
+        const shortPhaseMap: Record<string, string> = {
+          terminal_tower: 'TERMINAL TOWER',
+          terminal_approach: 'TERMINAL APPROACH',
+          enroute_artcc: 'EN-ROUTE ARTCC',
+          oceanic_hf: 'OCEANIC HF',
+        };
+        phaseBadge.textContent =
+          shortPhaseMap[atc.phase] ?? atc.phase.replace(/_/g, ' ').toUpperCase();
+        phaseBadge.style.fontSize = '9px';
+        phaseBadge.style.fontWeight = '700';
+        phaseBadge.style.fontFamily = 'var(--mono)';
+        phaseBadge.style.color = 'var(--gold)';
+        tagRow.appendChild(phaseBadge);
+
+        const physMeta = document.createElement('span');
+        physMeta.textContent = `LOS ${Math.round(atc.los_km)} km · ${atc.is_daylight ? 'DAY HF' : 'NIGHT HF'}`;
+        physMeta.style.fontSize = '9px';
+        physMeta.style.fontFamily = 'var(--mono)';
+        physMeta.style.color = 'var(--muted)';
+        tagRow.appendChild(physMeta);
+        sectorCard.appendChild(tagRow);
+
+        const facilityEl = document.createElement('div');
+        facilityEl.setAttribute('data-testid', 'atc-facility');
+        facilityEl.textContent = atc.phase_label || atc.facility;
+        facilityEl.style.fontSize = '11px';
+        facilityEl.style.fontWeight = '700';
+        facilityEl.style.color = 'var(--ink)';
+        facilityEl.style.marginTop = '2px';
+        sectorCard.appendChild(facilityEl);
+
+        if (
+          atc.nearest_airport &&
+          !(atc.phase_label || '').includes(atc.nearest_airport.ident)
+        ) {
+          const apSub = document.createElement('div');
+          apSub.textContent = `Nearest: ${atc.nearest_airport.ident} · ${atc.nearest_airport.name} (${Math.round(atc.nearest_airport.distance_km)} km)`;
+          apSub.style.fontSize = '9.5px';
+          apSub.style.color = 'var(--muted)';
+          apSub.style.marginTop = '1px';
+          sectorCard.appendChild(apSub);
+        }
+        atcBox.appendChild(sectorCard);
+
+        // 2. Detected VHF ATC Frequencies (OurAirports / ARTCC)
+        const vhfChannels: { freq_hz: number; freq_mhz: number; type: string; desc?: string }[] = [];
+        const seenMhz = new Set<string>();
+        const pushVhf = (f: { freq_hz: number; freq_mhz: number; type: string; description?: string }) => {
+          const key = f.freq_mhz.toFixed(3);
+          if (seenMhz.has(key)) return;
+          seenMhz.add(key);
+          vhfChannels.push({
+            freq_hz: f.freq_hz,
+            freq_mhz: f.freq_mhz,
+            type: f.type,
+            desc: f.description,
+          });
+        };
+        if (atc.primary_vhf) pushVhf(atc.primary_vhf);
+        if (atc.nearest_airport?.frequencies) {
+          for (const f of atc.nearest_airport.frequencies) {
+            if (vhfChannels.length >= 6) break;
+            pushVhf(f);
+          }
+        }
+
+        if (vhfChannels.length > 0) {
+          const pillWrap = document.createElement('div');
+          pillWrap.setAttribute('data-testid', 'atc-vhf-pills');
+          pillWrap.style.display = 'flex';
+          pillWrap.style.flexWrap = 'wrap';
+          pillWrap.style.gap = '4px';
+
+          for (const ch of vhfChannels) {
+            if (atc.vhf_sdr_in_range && atc.vhf_sdrs.length > 0) {
+              const pillBtn = document.createElement('button');
+              pillBtn.type = 'button';
+              pillBtn.textContent = `${ch.type} ${ch.freq_mhz.toFixed(3)}`;
+              pillBtn.title = `Tune live VHF SDR (${atc.vhf_sdrs[0].receiver.name}) to ${ch.type} ${ch.freq_mhz.toFixed(3)} MHz AM`;
+              pillBtn.style.fontSize = '9.5px';
+              pillBtn.style.fontFamily = 'var(--mono)';
+              pillBtn.style.fontWeight = '600';
+              pillBtn.style.padding = '2px 5px';
+              pillBtn.style.borderRadius = '3px';
+              pillBtn.style.background = 'var(--forest-bg)';
+              pillBtn.style.color = 'var(--forest)';
+              pillBtn.style.border = '1px solid var(--forest)';
+              pillBtn.style.cursor = 'pointer';
+              pillBtn.addEventListener('click', (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                tuneVhfChannel(
+                  atc,
+                  ch.freq_hz,
+                  `${ch.type} ${ch.freq_mhz.toFixed(3)} MHz AM`,
+                  atc.vhf_sdrs[0].passband,
+                );
+              });
+              pillWrap.appendChild(pillBtn);
+            } else {
+              const pill = document.createElement('span');
+              pill.textContent = `${ch.type} ${ch.freq_mhz.toFixed(3)}`;
+              pill.title = ch.desc || `${ch.type} ${ch.freq_mhz.toFixed(3)} MHz VHF Airband`;
+              pill.style.fontSize = '9.5px';
+              pill.style.fontFamily = 'var(--mono)';
+              pill.style.padding = '2px 5px';
+              pill.style.borderRadius = '3px';
+              pill.style.background = 'var(--desk)';
+              pill.style.color = 'var(--ink-2)';
+              pill.style.border = '1px solid var(--rule)';
+              pillWrap.appendChild(pill);
+            }
+          }
+          atcBox.appendChild(pillWrap);
+        }
+
+        // 3. Live VHF SDR CTA (only if in LOS) OR Honest LOS Note + LiveATC Link
+        if (atc.vhf_sdr_in_range && atc.vhf_sdrs.length > 0) {
+          const topVhf = atc.vhf_sdrs[0];
+          const targetVhfHz = atc.primary_vhf?.freq_hz ?? topVhf.freq_hz;
+          const targetVhfMhz = (targetVhfHz / 1e6).toFixed(3);
+          const vhfBtn = document.createElement('button');
+          vhfBtn.type = 'button';
+          vhfBtn.setAttribute('data-testid', 'atc-tune-vhf-btn');
+          vhfBtn.textContent = `▶ Tune Live VHF ATC (${targetVhfMhz} MHz AM · ${topVhf.receiver.name})`;
+          vhfBtn.style.width = '100%';
+          vhfBtn.style.background = 'var(--gold)';
+          vhfBtn.style.color = 'var(--gold-fg)';
+          vhfBtn.style.border = 'none';
+          vhfBtn.style.borderRadius = '4px';
+          vhfBtn.style.padding = '6px 8px';
+          vhfBtn.style.fontSize = '10.5px';
+          vhfBtn.style.fontWeight = '700';
+          vhfBtn.style.cursor = 'pointer';
+          vhfBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            tuneVhfChannel(
+              atc,
+              targetVhfHz,
+              `${targetVhfMhz} MHz AM`,
+              topVhf.passband,
+            );
+          });
+          atcBox.appendChild(vhfBtn);
+        } else {
+          const losNote = document.createElement('div');
+          losNote.setAttribute('data-testid', 'atc-vhf-los-note');
+          losNote.textContent =
+            atc.vhf_coverage_note ||
+            `No live VHF SDR within ${Math.round(atc.los_km)} km LOS — use LiveATC or Regional HF ATC below.`;
+          losNote.style.fontSize = '9.5px';
+          losNote.style.lineHeight = '1.35';
+          losNote.style.color = 'var(--muted)';
+          atcBox.appendChild(losNote);
+
+          if (atc.nearest_airport?.liveatc_url) {
+            const liveAtcLink = document.createElement('a');
+            liveAtcLink.setAttribute('data-testid', 'atc-liveatc-link');
+            liveAtcLink.href = atc.nearest_airport.liveatc_url;
+            liveAtcLink.target = '_blank';
+            liveAtcLink.rel = 'noopener noreferrer';
+            liveAtcLink.textContent = `🎧 Open LiveATC (${atc.nearest_airport.ident}) ↗`;
+            liveAtcLink.style.display = 'block';
+            liveAtcLink.style.textAlign = 'center';
+            liveAtcLink.style.background = 'var(--paper-alt)';
+            liveAtcLink.style.color = 'var(--gold)';
+            liveAtcLink.style.border = '1px solid var(--gold)';
+            liveAtcLink.style.borderRadius = '4px';
+            liveAtcLink.style.padding = '5px 8px';
+            liveAtcLink.style.fontSize = '10.5px';
+            liveAtcLink.style.fontWeight = '700';
+            liveAtcLink.style.textDecoration = 'none';
+            liveAtcLink.addEventListener('click', (ev) => ev.stopPropagation());
+            atcBox.appendChild(liveAtcLink);
+          }
+        }
+
+        // 4. Always-Live Active Regional HF ATC / VOLMET Channels
+        if (atc.hf_channels.length > 0) {
+          const hfHeader = document.createElement('div');
+          hfHeader.textContent = `LIVE REGIONAL HF ATC / VOLMET (${atc.is_daylight ? 'DAY' : 'NIGHT'} BAND)`;
+          hfHeader.style.fontSize = '9px';
+          hfHeader.style.fontWeight = '700';
+          hfHeader.style.letterSpacing = '0.05em';
+          hfHeader.style.color = 'var(--muted)';
+          hfHeader.style.marginTop = '2px';
+          atcBox.appendChild(hfHeader);
+
+          const hfWrap = document.createElement('div');
+          hfWrap.setAttribute('data-testid', 'atc-hf-channels');
+          hfWrap.style.display = 'flex';
+          hfWrap.style.flexDirection = 'column';
+          hfWrap.style.gap = '4px';
+
+          atc.hf_channels.forEach((ch, idx) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.setAttribute('data-testid', `atc-hf-btn-${idx}`);
+            const modeStr = (ch.mode || 'usb').toUpperCase();
+            const mhzStr = (ch.freq_hz / 1e6).toFixed(3);
+            btn.textContent = `📻 ${ch.label} · ${mhzStr} MHz ${modeStr}`;
+            btn.title = ch.note || `Tune nearest drop-free HF SDR to ${ch.label}`;
+            const isPrimary = idx === 0 && !atc.vhf_sdr_in_range;
+            btn.style.width = '100%';
+            btn.style.textAlign = 'left';
+            btn.style.background = isPrimary ? 'var(--gold)' : 'var(--paper-alt)';
+            btn.style.color = isPrimary ? 'var(--gold-fg)' : 'var(--ink)';
+            btn.style.border = isPrimary ? 'none' : '1px solid var(--rule-hi)';
+            btn.style.borderRadius = '4px';
+            btn.style.padding = '5px 8px';
+            btn.style.fontSize = '10.5px';
+            btn.style.fontWeight = '700';
+            btn.style.fontFamily = 'var(--mono)';
+            btn.style.cursor = 'pointer';
+            btn.addEventListener('click', (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              void tuneHfChannel(ch.freq_hz, ch.mode || 'usb', ch.label, ch.passband, btn);
+            });
+            hfWrap.appendChild(btn);
+          });
+          atcBox.appendChild(hfWrap);
+        }
+
+        // Re-evaluate MapLibre anchor after async hydration and nudge into map pane if needed
+        popup.setLngLat(coords);
+        keepPopupInViewport();
+      };
+
+      void api
+        .getAircraftAtc({
+          lat: coords[1],
+          lon: coords[0],
+          altitude_ft: altNum,
+          is_military: isMil,
+          callsign,
+        })
+        .then((atc) => {
+          if (aborted) return;
+          renderAtc(atc);
+        })
+        .catch(() => {
+          if (aborted) return;
+          atcBox.innerHTML = '';
+          const errMsg = document.createElement('div');
+          errMsg.textContent = 'ATC sector lookup unavailable — quick regional HF ATC fallback:';
+          errMsg.style.fontSize = '10px';
+          errMsg.style.color = 'var(--muted)';
+          atcBox.appendChild(errMsg);
+
+          const fbFreq = isMil ? 11_175_000 : 8_906_000;
+          const fbLabel = isMil ? 'USAF HFGCS · 11.175 MHz USB' : 'HF Air Traffic · 8.906 MHz USB';
+          const fbBtn = document.createElement('button');
+          fbBtn.type = 'button';
+          fbBtn.setAttribute('data-testid', 'atc-hf-btn-0');
+          fbBtn.textContent = `📻 ${fbLabel}`;
+          fbBtn.style.width = '100%';
+          fbBtn.style.background = 'var(--gold)';
+          fbBtn.style.color = 'var(--gold-fg)';
+          fbBtn.style.border = 'none';
+          fbBtn.style.borderRadius = '4px';
+          fbBtn.style.padding = '5px 8px';
+          fbBtn.style.fontSize = '10.5px';
+          fbBtn.style.fontWeight = '700';
+          fbBtn.style.cursor = 'pointer';
+          fbBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void tuneHfChannel(fbFreq, 'usb', fbLabel, { low: 150, high: 2850 }, fbBtn);
+          });
+          atcBox.appendChild(fbBtn);
+        });
     };
 
     map.on('load', () => {
@@ -1061,14 +1655,14 @@ export const TacticalMap: React.FC = () => {
       });
 
       const interactiveLayers = [
-        'receivers-layer',
-        'satnogs-layer',
-        'repeaters-layer',
         'aircraft-layer',
-        'vessels-layer',
-        'events-layer',
         'satellites-layer',
         'intel-points-layer',
+        'events-layer',
+        'vessels-layer',
+        'receivers-layer',
+        'repeaters-layer',
+        'satnogs-layer',
         'cables-layer',
       ];
 
@@ -1081,463 +1675,380 @@ export const TacticalMap: React.FC = () => {
         });
       }
 
-      // Receiver Popup
-      map.on('click', 'receivers-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const id = String(feat.properties?.id ?? '');
-        const rx = receiverByIdRef.current.get(id);
-        if (!rx) return;
-        selectReceiver(rx);
-        const coords =
-          feat.geometry.type === 'Point'
-            ? (feat.geometry.coordinates as [number, number])
-            : ([e.lngLat.lng, e.lngLat.lat] as [number, number]);
-
-        const typeLabel = formatReceiverTypeLabel(rx.type);
-        const rows: [string, string][] = [
-          ['Type:', typeLabel],
-          ['Loc:', rx.location ?? rx.grid ?? `${rx.lat?.toFixed(2)}, ${rx.lon?.toFixed(2)}`],
-          [
-            'Range:',
-            `${formatFrequency(rx.freq_min_hz, 2)} – ${formatFrequency(rx.freq_max_hz, 2)}`,
-          ],
-          ...(rx.freq_offset_hz
-            ? ([['Offset:', `+${formatFrequency(rx.freq_offset_hz, 2)}`]] as [string, string][])
-            : []),
-          ...(rx.users !== null && rx.users !== undefined && rx.users_max
-            ? ([['Users:', `${rx.users} / ${rx.users_max} ch`]] as [string, string][])
-            : []),
-          ...(rx.snr_all !== null && rx.snr_all !== undefined
-            ? ([['SNR:', `${rx.snr_all} dB${rx.snr_hf ? ` / ${rx.snr_hf} dB HF` : ''}`]] as [
-                string,
-                string,
-              ][])
-            : []),
-          ...(rx.antenna ? ([['Ant:', rx.antenna]] as [string, string][]) : []),
-          ...(rx.sdr_hw ? ([['HW:', rx.sdr_hw]] as [string, string][]) : []),
-        ];
-
-        const actions: { label: string; primary?: boolean; onClick?: () => void; href?: string }[] =
-          [];
-        if (rx.streamable) {
-          actions.push({
-            label: '▶ TUNE LIVE',
-            primary: true,
-            onClick: () => useIntelStore.getState().tuneToReceiver(rx),
-          });
-        } else if (rx.url) {
-          actions.push({ label: 'OPEN WEB UI ↗', href: rx.url });
-        }
-        if (rx.lat !== null && rx.lon !== null) {
-          actions.push({
-            label: 'PIN',
-            onClick: () => {
-              if (rx.lat !== null && rx.lon !== null) {
-                void useIntelStore.getState().setTargetPin(rx.lat, rx.lon);
-              }
-            },
-          });
-        }
-
-        const rxBadge = !rx.online
-          ? 'OFFLINE'
-          : rx.type === 'web888'
-            ? rx.streamable
-              ? 'WEB-888 · LIVE'
-              : 'WEB-888'
-            : rx.streamable
-              ? 'LIVE STREAM'
-              : typeLabel;
-
-        openEntityPopup(
-          rx.name,
-          rxBadge,
-          rx.streamable ? 'var(--forest)' : rx.online ? 'var(--gold)' : 'var(--crimson)',
-          rows,
-          coords,
-          actions,
-        );
-      });
-
-      // Repeater Popup
-      map.on('click', 'repeaters-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const p = (feat.properties ?? {}) as Record<string, unknown>;
-        const freqHz = Number(p.freq_hz ?? 0);
-        const coords =
-          feat.geometry.type === 'Point'
-            ? (feat.geometry.coordinates as [number, number])
-            : ([e.lngLat.lng, e.lngLat.lat] as [number, number]);
-        openEntityPopup(
-          String(p.callsign || p.name || 'Transmitter'),
-          String(p.mode || 'RF TX'),
-          'var(--gold)',
-          [
-            ['Name:', String(p.name ?? '')],
-            ['Freq:', formatFrequency(freqHz)],
-            ['Tone:', String(p.tone ?? '')],
-            ['QTH:', [p.location, p.country].filter(Boolean).join(', ')],
-            ['Notes:', String(p.notes ?? '')],
-          ],
-          coords,
-          [
-            {
-              label: '▶ TUNE FREQ + AUTO-SDR',
-              primary: true,
-              onClick: () => {
-                const st = useIntelStore.getState();
-                const mode = normalizeOsintDemodMode(String(p.mode ?? ''));
-                void st.pinAndAutoConnect(
-                  coords[1],
-                  coords[0],
-                  freqHz > 0 ? freqHz : undefined,
-                  p.mode ? mode : undefined,
-                );
-              },
-            },
-          ],
-        );
-      });
-
-      // SatNOGS Ground Station Popup
-      map.on('click', 'satnogs-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const p = (feat.properties ?? {}) as Record<string, unknown>;
-        const coords =
-          feat.geometry.type === 'Point'
-            ? (feat.geometry.coordinates as [number, number])
-            : ([e.lngLat.lng, e.lngLat.lat] as [number, number]);
-        openEntityPopup(
-          `SatNOGS #${p.id}: ${p.name}`,
-          String(p.status ?? 'ONLINE'),
-          'var(--satnogs)',
-          [
-            ['Grid:', String(p.qthlocator ?? '')],
-            ['Alt:', p.altitude ? `${p.altitude} m` : ''],
-            ['Obs:', String(p.observations ?? '')],
-            ['Bands:', String(p.bands ?? '')],
-          ],
-          coords,
-        );
-      });
-
-      // ADS-B Aircraft Popup
-      map.on('click', 'aircraft-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const p = (feat.properties ?? {}) as Record<string, unknown>;
-        const coords =
-          feat.geometry.type === 'Point'
-            ? (feat.geometry.coordinates as [number, number])
-            : ([e.lngLat.lng, e.lngLat.lat] as [number, number]);
-        const isMil = Boolean(p.is_military);
-        const suggestedHz = Number(p.suggested_rf_hz ?? (isMil ? 11_175_000 : 121_500_000));
-        const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? ''));
-        const altLabel = p.on_ground
-          ? 'GROUND'
-          : p.altitude_ft !== undefined && p.altitude_ft !== null
-            ? `${p.altitude_ft} ft`
-            : '';
-
-        const acActions: { label: string; primary?: boolean; onClick?: () => void }[] = isMil
-          ? [
-              {
-                label: '▶ 11.175 MHz USB (HFGCS)',
-                primary: true,
-                onClick: () => {
-                  void useIntelStore
-                    .getState()
-                    .pinAndAutoConnect(coords[1], coords[0], 11_175_000, 'usb');
-                },
-              },
-              {
-                label: '121.5 MHz AM',
-                onClick: () => {
-                  void useIntelStore
-                    .getState()
-                    .pinAndAutoConnect(coords[1], coords[0], 121_500_000, 'am');
-                },
-              },
-            ]
-          : suggestedHz === 1_090_000_000
-            ? [
-                {
-                  label: '▶ 121.5 MHz AM (Guard)',
-                  primary: true,
-                  onClick: () => {
-                    void useIntelStore
-                      .getState()
-                      .pinAndAutoConnect(coords[1], coords[0], 121_500_000, 'am');
-                  },
-                },
-                {
-                  label: '8.918 MHz USB (HF ATC)',
-                  onClick: () => {
-                    void useIntelStore
-                      .getState()
-                      .pinAndAutoConnect(coords[1], coords[0], 8_918_000, 'usb');
-                  },
-                },
-              ]
-            : [
-                {
-                  label: `▶ ${formatFrequency(suggestedHz, 2)} (${suggestedMode.toUpperCase()})`,
-                  primary: true,
-                  onClick: () => {
-                    void useIntelStore
-                      .getState()
-                      .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode);
-                  },
-                },
-                {
-                  label: '8.918 MHz USB (HF ATC)',
-                  onClick: () => {
-                    void useIntelStore
-                      .getState()
-                      .pinAndAutoConnect(coords[1], coords[0], 8_918_000, 'usb');
-                  },
-                },
-              ];
-
-        openEntityPopup(
-          String(p.callsign || p.registration || p.hex || 'Aircraft'),
-          isMil ? 'MIL ADS-B' : 'CIVIL ADS-B',
-          isMil ? '#f06e67' : '#7dd3fc',
-          [
-            ['Hex / Reg:', [p.hex, p.registration].filter(Boolean).join(' · ')],
-            ['Aircraft:', [p.aircraft_type, p.desc].filter(Boolean).join(' — ')],
-            ['Alt / Spd:', [altLabel, p.speed_kt !== undefined && p.speed_kt !== null ? `${p.speed_kt} kt` : ''].filter(Boolean).join(' · ')],
-            ['Hdg / Sqk:', [p.heading_deg !== undefined && p.heading_deg !== null ? `${Math.round(Number(p.heading_deg))}°` : '', p.squawk ? `SQK ${p.squawk}` : ''].filter(Boolean).join(' · ')],
-            ...(p.emergency && String(p.emergency) !== 'none'
-              ? ([['Alert:', String(p.emergency)]] as [string, string][])
-              : []),
-            ['RF Cue:', String(p.suggested_rf_label ?? formatFrequency(suggestedHz, 2))],
-          ],
-          coords,
-          acActions,
-        );
-      });
-
-      // AIS Vessel Popup
-      map.on('click', 'vessels-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const p = (feat.properties ?? {}) as Record<string, unknown>;
-        const coords =
-          feat.geometry.type === 'Point'
-            ? (feat.geometry.coordinates as [number, number])
-            : ([e.lngLat.lng, e.lngLat.lat] as [number, number]);
-        const suggestedHz = Number(p.suggested_rf_hz ?? 156_800_000);
-        const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'fm'));
-        openEntityPopup(
-          String(p.name || `MMSI ${p.mmsi}`),
-          String(p.ship_category ?? 'AIS').toUpperCase(),
-          '#38bdf8',
-          [
-            ['MMSI / CS:', [p.mmsi, p.callsign].filter(Boolean).join(' · ')],
-            ['Type:', String(p.ship_type ?? '')],
-            ['Status:', String(p.nav_status_text ?? '')],
-            ['Dest:', String(p.destination ?? '')],
-            ['SOG / COG:', [p.sog_kt !== undefined ? `${p.sog_kt} kt` : '', p.cog_deg !== undefined && p.cog_deg !== null ? `${Math.round(Number(p.cog_deg))}°` : ''].filter(Boolean).join(' · ')],
-            ['RF Cue:', String(p.suggested_rf_label ?? formatFrequency(suggestedHz, 3))],
-          ],
-          coords,
-          [
-            {
-              label: `▶ TUNE ${formatFrequency(suggestedHz, 3)} + AUTO-SDR`,
-              primary: true,
-              onClick: () => {
-                void useIntelStore
-                  .getState()
-                  .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode);
-              },
-            },
-            ...(suggestedHz > 30_000_000
-              ? [
-                  {
-                    label: '2.182 MHz USB (GMDSS)',
-                    onClick: () => {
-                      void useIntelStore
-                        .getState()
-                        .pinAndAutoConnect(coords[1], coords[0], 2_182_000, 'usb');
-                    },
-                  },
-                ]
-              : []),
-          ],
-        );
-      });
-
-      // Satellite Popup
-      map.on('click', 'satellites-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const p = (feat.properties ?? {}) as Record<string, unknown>;
-        const coords =
-          feat.geometry.type === 'Point'
-            ? (feat.geometry.coordinates as [number, number])
-            : ([e.lngLat.lng, e.lngLat.lat] as [number, number]);
-        const norad = p.norad_id ?? p.norad_cat_id;
-        const suggestedHz = Number(p.suggested_rf_hz ?? 145_800_000);
-        const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'fm'));
-        const actions: { label: string; primary?: boolean; onClick?: () => void; href?: string }[] = [];
-        if (norad) {
-          actions.push({
-            label: '90m ORBIT',
-            primary: true,
-            onClick: () => {
-              void useIntelStore.getState().loadSatelliteTrack(String(norad));
-            },
-          });
-        }
-        actions.push({
-          label: `▶ TUNE ${formatFrequency(suggestedHz, 2)}`,
-          onClick: () => {
-            void useIntelStore
-              .getState()
-              .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode);
-          },
-        });
-        if (p.satnogs_db_url) {
-          actions.push({ label: 'SatNOGS ↗', href: String(p.satnogs_db_url) });
-        }
-        openEntityPopup(
-          String(p.name || `NORAD ${norad}`),
-          `${String(p.orbit_regime ?? 'ORBIT')} · ${String(p.group ?? '').toUpperCase()}`,
-          '#c084fc',
-          [
-            ['NORAD:', String(norad ?? '')],
-            ['Alt / Vel:', [p.altitude_km !== undefined ? `${Math.round(Number(p.altitude_km))} km` : '', p.velocity_kms !== undefined ? `${Number(p.velocity_kms).toFixed(2)} km/s` : ''].filter(Boolean).join(' · ')],
-            ['Footprint:', p.footprint_radius_km !== undefined ? `${Math.round(Number(p.footprint_radius_km))} km horizon` : ''],
-            ['RF Band:', String(p.rf_band ?? formatFrequency(suggestedHz, 2))],
-          ],
-          coords,
-          actions,
-        );
-      });
-
-      // Conflict / Thermal / Seismic Event Popup
-      map.on('click', 'events-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const p = (feat.properties ?? {}) as Record<string, unknown>;
-        const coords =
-          feat.geometry.type === 'Point'
-            ? (feat.geometry.coordinates as [number, number])
-            : ([e.lngLat.lng, e.lngLat.lat] as [number, number]);
-        const suggestedHz = Number(p.suggested_rf_hz ?? 11_175_000);
-        const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'usb'));
-        openEntityPopup(
-          String(p.title || 'OSINT Event'),
-          `${String(p.category ?? 'EVENT').toUpperCase()} · ${String(p.severity ?? '').toUpperCase()}`,
-          p.category === 'military' ? '#f06e67' : p.category === 'seismic' ? '#a78bfa' : '#fb923c',
-          [
-            ['Source:', String(p.source ?? '')],
-            ...(p.place ? ([['Place:', String(p.place)]] as [string, string][]) : []),
-            ...(p.magnitude !== undefined && p.magnitude !== null
-              ? ([['Magnitude:', `${p.magnitude}${p.magnitude_unit ? ` ${p.magnitude_unit}` : ''}${p.depth_km ? ` · ${p.depth_km} km depth` : ''}`]] as [string, string][])
-              : []),
-            ['Time:', String(p.timestamp ?? '')],
-            ['RF Cue:', String(p.suggested_rf_label ?? formatFrequency(suggestedHz, 2))],
-          ],
-          coords,
-          [
-            {
-              label: `▶ TUNE ${formatFrequency(suggestedHz, 2)} + AUTO-SDR`,
-              primary: true,
-              onClick: () => {
-                void useIntelStore
-                  .getState()
-                  .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode);
-              },
-            },
-            ...(p.url ? [{ label: 'SOURCE ↗', href: String(p.url) }] : []),
-          ],
-        );
-      });
-
-      // Submarine Cable Popup
-      map.on('click', 'cables-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const p = (feat.properties ?? {}) as Record<string, unknown>;
-        const coords: [number, number] = [e.lngLat.lng, e.lngLat.lat];
-        const suggestedHz = Number(p.suggested_rf_hz ?? 156_800_000);
-        const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'fm'));
-        openEntityPopup(
-          String(p.name || 'Submarine Fiber Cable'),
-          'SUBSEA CABLE',
-          '#2dd4bf',
-          [
-            ['Source:', 'TeleGeography Submarine Cable Map'],
-            ['RF Cue:', String(p.suggested_rf_label ?? 'Marine VHF Ch16 (156.8 MHz)')],
-          ],
-          coords,
-          [
-            {
-              label: '▶ TUNE Ch16 + AUTO-SDR',
-              primary: true,
-              onClick: () => {
-                void useIntelStore
-                  .getState()
-                  .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode);
-              },
-            },
-            {
-              label: '2.182 MHz GMDSS',
-              onClick: () => {
-                void useIntelStore
-                  .getState()
-                  .pinAndAutoConnect(coords[1], coords[0], 2_182_000, 'usb');
-              },
-            },
-            ...(p.url ? [{ label: 'CABLE MAP ↗', href: String(p.url) }] : []),
-          ],
-        );
-      });
-
-      // Public Intelligence Release Popup
-      map.on('click', 'intel-points-layer', (e) => {
-        const feat = e.features?.[0];
-        if (!feat) return;
-        const p = (feat.properties ?? {}) as Record<string, unknown>;
-        const coords =
-          feat.geometry.type === 'Point'
-            ? (feat.geometry.coordinates as [number, number])
-            : ([e.lngLat.lng, e.lngLat.lat] as [number, number]);
-        openEntityPopup(
-          String(p.title || 'Public Intelligence Release'),
-          `${String(p.category ?? 'INTEL').toUpperCase()}${p.severity ? ` · ${String(p.severity).toUpperCase()}` : ''}`,
-          '#f2be42',
-          [
-            ['Origin:', String(p.origin_name ?? p.source_label ?? p.source ?? '')],
-            ['Theater:', String(p.target_name ?? p.target_scope ?? '')],
-            ...(p.distance_km ? ([['Arc Dist:', `${Math.round(Number(p.distance_km))} km`]] as [string, string][]) : []),
-            ['Published:', String(p.published_at ?? p.date ?? '')],
-          ],
-          coords,
-          [
-            {
-              label: '▶ PIN THEATER + AUTO-SDR',
-              primary: true,
-              onClick: () => {
-                void useIntelStore.getState().pinAndAutoConnect(coords[1], coords[0]);
-              },
-            },
-            ...(p.url ? [{ label: 'OFFICIAL RELEASE ↗', href: String(p.url) }] : []),
-          ],
-        );
-      });
-
-      // Left-click empty map -> drop target pin
+      // Unified priority-ordered click dispatcher (top-most layer wins; empty map drops target pin)
       map.on('click', (e) => {
         const existingLayers = interactiveLayers.filter((id) => Boolean(map.getLayer(id)));
-        const hit = map.queryRenderedFeatures(e.point, { layers: existingLayers });
-        if (hit.length > 0) return;
-        void useIntelStore.getState().setTargetPin(e.lngLat.lat, e.lngLat.lng);
+        const hits = map.queryRenderedFeatures(e.point, { layers: existingLayers });
+
+        if (hits.length === 0) {
+          void useIntelStore.getState().setTargetPin(e.lngLat.lat, e.lngLat.lng);
+          return;
+        }
+
+        // Pick highest-priority layer feature so aircraft/satellites/events are never shadowed by cables/receivers below
+        let chosen = hits[0];
+        let bestRank = interactiveLayers.indexOf(chosen.layer.id);
+        for (const f of hits) {
+          const r = interactiveLayers.indexOf(f.layer.id);
+          if (r !== -1 && (bestRank === -1 || r < bestRank)) {
+            chosen = f;
+            bestRank = r;
+          }
+        }
+
+        const layerId = chosen.layer.id;
+        const p = (chosen.properties ?? {}) as Record<string, unknown>;
+        const coords: [number, number] =
+          chosen.geometry.type === 'Point'
+            ? (chosen.geometry.coordinates as [number, number])
+            : [e.lngLat.lng, e.lngLat.lat];
+
+        if (layerId === 'aircraft-layer') {
+          openAircraftAtcPopup(p, coords);
+          return;
+        }
+
+        if (layerId === 'receivers-layer') {
+          const id = String(p.id ?? '');
+          const rx = receiverByIdRef.current.get(id);
+          if (!rx) return;
+          selectReceiver(rx);
+          const typeLabel = formatReceiverTypeLabel(rx.type);
+          const rows: [string, string][] = [
+            ['Type:', typeLabel],
+            ['Loc:', rx.location ?? rx.grid ?? `${rx.lat?.toFixed(2)}, ${rx.lon?.toFixed(2)}`],
+            [
+              'Range:',
+              `${formatFrequency(rx.freq_min_hz, 2)} – ${formatFrequency(rx.freq_max_hz, 2)}`,
+            ],
+            ...(rx.freq_offset_hz
+              ? ([['Offset:', `+${formatFrequency(rx.freq_offset_hz, 2)}`]] as [string, string][])
+              : []),
+            ...(rx.users !== null && rx.users !== undefined && rx.users_max
+              ? ([['Users:', `${rx.users} / ${rx.users_max} ch`]] as [string, string][])
+              : []),
+            ...(rx.snr_all !== null && rx.snr_all !== undefined
+              ? ([['SNR:', `${rx.snr_all} dB${rx.snr_hf ? ` / ${rx.snr_hf} dB HF` : ''}`]] as [
+                  string,
+                  string,
+                ][])
+              : []),
+            ...(rx.antenna ? ([['Ant:', rx.antenna]] as [string, string][]) : []),
+            ...(rx.sdr_hw ? ([['HW:', rx.sdr_hw]] as [string, string][]) : []),
+          ];
+
+          const actions: {
+            label: string;
+            primary?: boolean;
+            onClick?: () => void | boolean | Promise<void | boolean>;
+            href?: string;
+          }[] = [];
+          if (rx.streamable) {
+            actions.push({
+              label: '▶ TUNE LIVE',
+              primary: true,
+              onClick: () => useIntelStore.getState().tuneToReceiver(rx),
+            });
+          } else if (rx.url) {
+            actions.push({ label: 'OPEN WEB UI ↗', href: rx.url });
+          }
+          if (rx.lat !== null && rx.lon !== null) {
+            actions.push({
+              label: 'PIN',
+              onClick: () => {
+                if (rx.lat !== null && rx.lon !== null) {
+                  void useIntelStore.getState().setTargetPin(rx.lat, rx.lon);
+                }
+              },
+            });
+          }
+
+          const rxBadge = !rx.online
+            ? 'OFFLINE'
+            : rx.type === 'web888'
+              ? rx.streamable
+                ? 'WEB-888 · LIVE'
+                : 'WEB-888'
+              : rx.streamable
+                ? 'LIVE STREAM'
+                : typeLabel;
+
+          openEntityPopup(
+            rx.name,
+            rxBadge,
+            rx.streamable ? 'var(--forest)' : rx.online ? 'var(--gold)' : 'var(--crimson)',
+            rows,
+            coords,
+            actions,
+          );
+          return;
+        }
+
+        if (layerId === 'repeaters-layer') {
+          const freqHz = Number(p.freq_hz ?? 0);
+          openEntityPopup(
+            String(p.callsign || p.name || 'Transmitter'),
+            String(p.mode || 'RF TX'),
+            'var(--gold)',
+            [
+              ['Name:', String(p.name ?? '')],
+              ['Freq:', formatFrequency(freqHz)],
+              ['Tone:', String(p.tone ?? '')],
+              ['QTH:', [p.location, p.country].filter(Boolean).join(', ')],
+              ['Notes:', String(p.notes ?? '')],
+            ],
+            coords,
+            [
+              {
+                label: '▶ TUNE FREQ + AUTO-SDR',
+                primary: true,
+                onClick: () => {
+                  const st = useIntelStore.getState();
+                  const mode = normalizeOsintDemodMode(String(p.mode ?? ''));
+                  return st.pinAndAutoConnect(
+                    coords[1],
+                    coords[0],
+                    freqHz > 0 ? freqHz : undefined,
+                    p.mode ? mode : undefined,
+                  );
+                },
+              },
+            ],
+          );
+          return;
+        }
+
+        if (layerId === 'satnogs-layer') {
+          openEntityPopup(
+            `SatNOGS #${p.id}: ${p.name}`,
+            String(p.status ?? 'ONLINE'),
+            'var(--satnogs)',
+            [
+              ['Grid:', String(p.qthlocator ?? '')],
+              ['Alt:', p.altitude ? `${p.altitude} m` : ''],
+              ['Obs:', String(p.observations ?? '')],
+              ['Bands:', String(p.bands ?? '')],
+            ],
+            coords,
+          );
+          return;
+        }
+
+        if (layerId === 'vessels-layer') {
+          const suggestedHz = Number(p.suggested_rf_hz ?? 156_800_000);
+          const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'fm'));
+          openEntityPopup(
+            String(p.name || `MMSI ${p.mmsi}`),
+            String(p.ship_category ?? 'AIS').toUpperCase(),
+            '#38bdf8',
+            [
+              ['MMSI / CS:', [p.mmsi, p.callsign].filter(Boolean).join(' · ')],
+              ['Type:', String(p.ship_type ?? '')],
+              ['Status:', String(p.nav_status_text ?? '')],
+              ['Dest:', String(p.destination ?? '')],
+              [
+                'SOG / COG:',
+                [
+                  p.sog_kt !== undefined ? `${p.sog_kt} kt` : '',
+                  p.cog_deg !== undefined && p.cog_deg !== null
+                    ? `${Math.round(Number(p.cog_deg))}°`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · '),
+              ],
+              ['RF Cue:', String(p.suggested_rf_label ?? formatFrequency(suggestedHz, 3))],
+            ],
+            coords,
+            [
+              {
+                label: `▶ TUNE ${formatFrequency(suggestedHz, 3)} + AUTO-SDR`,
+                primary: true,
+                onClick: () =>
+                  useIntelStore
+                    .getState()
+                    .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode),
+              },
+              ...(suggestedHz > 30_000_000
+                ? [
+                    {
+                      label: '2.182 MHz USB (GMDSS)',
+                      onClick: () =>
+                        useIntelStore
+                          .getState()
+                          .pinAndAutoConnect(coords[1], coords[0], 2_182_000, 'usb', {
+                            low: 150,
+                            high: 2850,
+                          }),
+                    },
+                  ]
+                : []),
+            ],
+          );
+          return;
+        }
+
+        if (layerId === 'satellites-layer') {
+          const norad = p.norad_id ?? p.norad_cat_id;
+          const suggestedHz = Number(p.suggested_rf_hz ?? 145_800_000);
+          const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'fm'));
+          const actions: {
+            label: string;
+            primary?: boolean;
+            onClick?: () => void | boolean | Promise<void | boolean>;
+            href?: string;
+          }[] = [];
+          if (norad) {
+            actions.push({
+              label: '90m ORBIT',
+              primary: true,
+              onClick: () => useIntelStore.getState().loadSatelliteTrack(String(norad)),
+            });
+          }
+          actions.push({
+            label: `▶ TUNE ${formatFrequency(suggestedHz, 2)}`,
+            onClick: () =>
+              useIntelStore
+                .getState()
+                .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode),
+          });
+          if (p.satnogs_db_url) {
+            actions.push({ label: 'SatNOGS ↗', href: String(p.satnogs_db_url) });
+          }
+          openEntityPopup(
+            String(p.name || `NORAD ${norad}`),
+            `${String(p.orbit_regime ?? 'ORBIT')} · ${String(p.group ?? '').toUpperCase()}`,
+            '#c084fc',
+            [
+              ['NORAD:', String(norad ?? '')],
+              [
+                'Alt / Vel:',
+                [
+                  p.altitude_km !== undefined ? `${Math.round(Number(p.altitude_km))} km` : '',
+                  p.velocity_kms !== undefined
+                    ? `${Number(p.velocity_kms).toFixed(2)} km/s`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · '),
+              ],
+              [
+                'Footprint:',
+                p.footprint_radius_km !== undefined
+                  ? `${Math.round(Number(p.footprint_radius_km))} km horizon`
+                  : '',
+              ],
+              ['RF Band:', String(p.rf_band ?? formatFrequency(suggestedHz, 2))],
+            ],
+            coords,
+            actions,
+          );
+          return;
+        }
+
+        if (layerId === 'events-layer') {
+          const suggestedHz = Number(p.suggested_rf_hz ?? 11_175_000);
+          const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'usb'));
+          openEntityPopup(
+            String(p.title || 'OSINT Event'),
+            `${String(p.category ?? 'EVENT').toUpperCase()} · ${String(p.severity ?? '').toUpperCase()}`,
+            p.category === 'military'
+              ? '#f06e67'
+              : p.category === 'seismic'
+                ? '#a78bfa'
+                : '#fb923c',
+            [
+              ['Source:', String(p.source ?? '')],
+              ...(p.place ? ([['Place:', String(p.place)]] as [string, string][]) : []),
+              ...(p.magnitude !== undefined && p.magnitude !== null
+                ? ([
+                    [
+                      'Magnitude:',
+                      `${p.magnitude}${p.magnitude_unit ? ` ${p.magnitude_unit}` : ''}${p.depth_km ? ` · ${p.depth_km} km depth` : ''}`,
+                    ],
+                  ] as [string, string][])
+                : []),
+              ['Time:', String(p.timestamp ?? '')],
+              ['RF Cue:', String(p.suggested_rf_label ?? formatFrequency(suggestedHz, 2))],
+            ],
+            coords,
+            [
+              {
+                label: `▶ TUNE ${formatFrequency(suggestedHz, 2)} + AUTO-SDR`,
+                primary: true,
+                onClick: () =>
+                  useIntelStore
+                    .getState()
+                    .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode),
+              },
+              ...(p.url ? [{ label: 'SOURCE ↗', href: String(p.url) }] : []),
+            ],
+          );
+          return;
+        }
+
+        if (layerId === 'cables-layer') {
+          const suggestedHz = Number(p.suggested_rf_hz ?? 156_800_000);
+          const suggestedMode = normalizeOsintDemodMode(String(p.suggested_rf_mode ?? 'fm'));
+          openEntityPopup(
+            String(p.name || 'Submarine Fiber Cable'),
+            'SUBSEA CABLE',
+            '#2dd4bf',
+            [
+              ['Source:', 'TeleGeography Submarine Cable Map'],
+              ['RF Cue:', String(p.suggested_rf_label ?? 'Marine VHF Ch16 (156.8 MHz)')],
+            ],
+            coords,
+            [
+              {
+                label: '▶ TUNE Ch16 + AUTO-SDR',
+                primary: true,
+                onClick: () =>
+                  useIntelStore
+                    .getState()
+                    .pinAndAutoConnect(coords[1], coords[0], suggestedHz, suggestedMode),
+              },
+              {
+                label: '2.182 MHz GMDSS',
+                onClick: () =>
+                  useIntelStore
+                    .getState()
+                    .pinAndAutoConnect(coords[1], coords[0], 2_182_000, 'usb', {
+                      low: 150,
+                      high: 2850,
+                    }),
+              },
+              ...(p.url ? [{ label: 'CABLE MAP ↗', href: String(p.url) }] : []),
+            ],
+          );
+          return;
+        }
+
+        if (layerId === 'intel-points-layer') {
+          openEntityPopup(
+            String(p.title || 'Public Intelligence Release'),
+            `${String(p.category ?? 'INTEL').toUpperCase()}${p.severity ? ` · ${String(p.severity).toUpperCase()}` : ''}`,
+            '#f2be42',
+            [
+              ['Origin:', String(p.origin_name ?? p.source_label ?? p.source ?? '')],
+              ['Theater:', String(p.target_name ?? p.target_scope ?? '')],
+              ...(p.distance_km
+                ? ([['Arc Dist:', `${Math.round(Number(p.distance_km))} km`]] as [string, string][])
+                : []),
+              ['Published:', String(p.published_at ?? p.date ?? '')],
+            ],
+            coords,
+            [
+              {
+                label: '▶ PIN THEATER + AUTO-SDR',
+                primary: true,
+                onClick: () =>
+                  useIntelStore.getState().pinAndAutoConnect(coords[1], coords[0]),
+              },
+              ...(p.url ? [{ label: 'OFFICIAL RELEASE ↗', href: String(p.url) }] : []),
+            ],
+          );
+        }
       });
 
       // Right-click anywhere -> drop target pin
@@ -1663,22 +2174,23 @@ export const TacticalMap: React.FC = () => {
     <div className="relative h-full w-full overflow-hidden" style={{ background: 'var(--desk)' }}>
       <div ref={containerRef} className="h-full w-full" />
 
-      {/* Target Pin & Matched Nearest SDRs HUD Card */}
+      {/* Target Pin & Matched Nearest SDRs HUD Card (anchored bottom-right, clear of LayerControl on left) */}
       {targetPin && (
         <div
-          className="pointer-events-auto absolute bottom-3 left-3 z-20 w-[320px] max-w-[calc(100%-24px)] overflow-hidden rounded-md border shadow-panel backdrop-blur-md"
+          data-testid="target-pin-hud"
+          className="pointer-events-auto absolute bottom-14 right-2.5 z-20 flex max-h-[calc(100%-68px)] w-[304px] max-w-[calc(100%-24px)] flex-col overflow-hidden rounded-md border shadow-panel backdrop-blur-md"
           style={{
             background: 'color-mix(in srgb, var(--paper) 94%, transparent)',
             borderColor: 'var(--gold)',
           }}
         >
           <div
-            className="flex items-center justify-between border-b px-2.5 py-1.5"
+            className="flex shrink-0 items-center justify-between border-b px-2.5 py-1.5"
             style={{ background: 'var(--header-bg)', borderColor: 'var(--rule)' }}
           >
             <div className="flex items-center gap-1.5">
               <Crosshair className="h-3.5 w-3.5 text-crimson" />
-              <span className="text-[11px] font-bold tracking-wider text-gold font-mono-num">
+              <span className="text-[10.5px] font-bold tracking-wider text-gold font-mono-num">
                 TARGET PIN · {targetPin.lat.toFixed(3)}, {targetPin.lon.toFixed(3)}
               </span>
             </div>
@@ -1693,7 +2205,7 @@ export const TacticalMap: React.FC = () => {
             </button>
           </div>
 
-          <div className="p-2">
+          <div className="min-h-0 flex-1 overflow-y-auto p-2">
             <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] text-muted font-mono-num">
               <span>FREQ: {formatFrequency(tunedFreqHz)}</span>
               <button
@@ -1796,10 +2308,10 @@ export const TacticalMap: React.FC = () => {
         </div>
       )}
 
-      {/* Active Satellite 90m Orbit Track & SatNOGS Transponders HUD */}
+      {/* Active Satellite 90m Orbit Track & SatNOGS Transponders HUD (top-right clear of Target Pin & NavControl) */}
       {activeSatelliteTrackMeta && (
         <div
-          className="pointer-events-auto absolute bottom-14 right-2.5 z-20 w-[285px] max-w-[calc(100%-24px)] overflow-hidden rounded-md border shadow-panel backdrop-blur-md"
+          className="pointer-events-auto absolute right-12 top-2.5 z-20 w-[285px] max-w-[calc(100%-24px)] overflow-hidden rounded-md border shadow-panel backdrop-blur-md"
           style={{
             background: 'color-mix(in srgb, var(--paper) 94%, transparent)',
             borderColor: '#c084fc',

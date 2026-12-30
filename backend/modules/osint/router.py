@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, status
 
 from backend.modules.osint import utc_now_iso
+from backend.modules.osint.atc import resolve_aircraft_atc
 from backend.modules.osint.aviation import fetch_aircraft
 from backend.modules.osint.conflicts import fetch_events
 from backend.modules.osint.infra import fetch_cables
@@ -71,6 +72,7 @@ async def osint_summary(
         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
         "endpoints": {
             "aircraft": "/api/osint/aircraft",
+            "aircraft_atc": "/api/osint/aircraft/atc",
             "vessels": "/api/osint/vessels",
             "events": "/api/osint/events",
             "satellites": "/api/osint/satellites",
@@ -103,6 +105,27 @@ async def osint_aircraft(
             dist_nm=dist_nm,
             limit=limit,
             force_refresh=force_refresh,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@osint_router.get("/aircraft/atc")
+async def osint_aircraft_atc(
+    lat: float = Query(..., ge=-90.0, le=90.0, description="Aircraft latitude in decimal degrees."),
+    lon: float = Query(..., ge=-180.0, le=180.0, description="Aircraft longitude in decimal degrees."),
+    altitude_ft: float | None = Query(default=None, ge=-2000.0, le=120000.0, description="Aircraft barometric/geometric altitude in feet."),
+    is_military: bool = Query(default=False, description="Whether aircraft is military (adds Trenton Military / RAF Volmet / USAF HFGCS channels)."),
+    callsign: str = Query(default="", max_length=32, description="Optional aircraft callsign."),
+) -> dict[str, Any]:
+    """Dynamically resolve an aircraft's active ATC sector, real OurAirports VHF frequencies, live VHF SDR LOS coverage, LiveATC link, and solar-aware regional HF ATC/VOLMET channels."""
+    try:
+        return await resolve_aircraft_atc(
+            lat=lat,
+            lon=lon,
+            altitude_ft=altitude_ft,
+            is_military=is_military,
+            callsign=callsign,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

@@ -649,6 +649,10 @@ def decode_cw(
         "elements": int(on_durs.size),
         "agc_applied": True,
         "qrn_blanked_samples": qrn_blanked,
+        "recommended_params": {
+            "tone_hz": round(detected_tone, 1),
+            "wpm": round(wpm, 1),
+        },
     }
 
 
@@ -729,6 +733,13 @@ ITA2_FIGS: dict[int, str] = {
 
 ITA2_CODE_LTRS = 0x1F
 ITA2_CODE_FIGS = 0x1B
+
+STANDARD_RTTY_SHIFTS: tuple[float, ...] = (170.0, 425.0, 450.0, 850.0)
+STANDARD_RTTY_BAUDS: tuple[float, ...] = (45.45, 50.0, 75.0)
+_RTTY_CLEAN_CHARS: frozenset[str] = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \r\n.-/,:+")
+_RTTY_CORE_ALNUM_SPACE: frozenset[str] = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \r\n")
+_RTTY_FIGS_NOISE_CHARS: frozenset[str] = frozenset("$'!()\"#&?;\x07")
+_RTTY_VOWELS: frozenset[str] = frozenset("AEIOUY")
 
 _CHAR_TO_ITA2_LTRS: dict[str, int] = {ch: code for code, ch in ITA2_LTRS.items() if ch}
 _CHAR_TO_ITA2_FIGS: dict[str, int] = {ch: code for code, ch in ITA2_FIGS.items() if ch}
@@ -866,6 +877,115 @@ def _detect_fsk_pair(
     return f_high, f_low, snr_db
 
 
+def _detect_fsk_pair_auto(
+    x: np.ndarray,
+    sample_rate: int,
+    min_hz: float = 300.0,
+    max_hz: float = 3600.0,
+) -> tuple[float, float, float, float, float]:
+    """Auto-detect twin FSK mark/space audio tones and snap shift to standard RTTY shifts (170/425/450/850 Hz).
+
+    Returns `(f_high, f_low, snapped_shift_hz, measured_shift_hz, snr_db)` keeping exact
+    measured `(f_high, f_low)` for matched quadrature filtering.
+    """
+    nperseg = min(x.size, 4096)
+    nfft = max(8192, 1 << int(math.ceil(math.log2(max(256, nperseg)))))
+    freqs, psd = sp_signal.welch(x, fs=sample_rate, window="hann", nperseg=nperseg, nfft=nfft)
+    df = float(freqs[1] - freqs[0]) if freqs.size > 1 else 1.0
+
+    hi_lim = min(float(max_hz), float(sample_rate) * 0.48)
+    lo_idx = int(np.searchsorted(freqs, float(min_hz)))
+    hi_idx = int(np.searchsorted(freqs, hi_lim))
+    if hi_idx <= lo_idx + 8:
+        return 2125.0, 1955.0, 170.0, 170.0, 0.0
+
+    band_f = freqs[lo_idx:hi_idx]
+    band_p = np.maximum(psd[lo_idx:hi_idx], 1e-24)
+    band_med = float(np.median(band_p))
+
+    # Gentle ~15 Hz Hann smoothing suppresses random-bit ripple on 75 bd FSK without merging 170 Hz shifts
+    k_bins = max(3, int(round(15.0 / df)))
+    if k_bins % 2 == 0:
+        k_bins += 1
+    k_win = np.hanning(k_bins + 2)[1:-1]
+    k_win = k_win / float(np.sum(k_win))
+    smooth_p = np.convolve(band_p, k_win, mode="same")
+
+    max_sp = float(np.max(smooth_p))
+    min_dist = max(3, int(round(110.0 / df)))
+    peaks_idx, _ = sp_signal.find_peaks(smooth_p, distance=min_dist, height=max_sp * 0.05)
+
+    def _refine_peak_centroid(pk_bin: int) -> tuple[float, float]:
+        half_w = max(2, int(round(20.0 / df)))
+        s0 = max(0, pk_bin - half_w)
+        s1 = min(band_p.size, pk_bin + half_w + 1)
+        seg_p = band_p[s0:s1]
+        seg_f = band_f[s0:s1]
+        weights = np.maximum(seg_p - band_med, 0.0)
+        w_sum = float(np.sum(weights))
+        if w_sum > 1e-24:
+            f_c = float(np.sum(seg_f * weights) / w_sum)
+        else:
+            f_c = float(band_f[pk_bin])
+        return f_c, float(np.max(seg_p))
+
+    best_pair: tuple[float, float, float, float, float, float] | None = None
+    if peaks_idx.size >= 2:
+        top_peaks = sorted(peaks_idx.tolist(), key=lambda i: float(smooth_p[i]), reverse=True)[:8]
+        refined = [(*_refine_peak_centroid(idx), float(smooth_p[idx])) for idx in top_peaks]
+        for a_i in range(len(refined)):
+            fa, raw_pa, sm_pa = refined[a_i]
+            for b_i in range(a_i + 1, len(refined)):
+                fb, raw_pb, sm_pb = refined[b_i]
+                f_lo, f_hi = (fa, fb) if fa < fb else (fb, fa)
+                sep = f_hi - f_lo
+                nearest_std = min(STANDARD_RTTY_SHIFTS, key=lambda s: abs(sep - s))
+                dist = abs(sep - nearest_std)
+                if dist <= max(35.0, 0.08 * nearest_std):
+                    # Weight geometric smoothed-peak power + crisp proximity to standard shift
+                    pair_sc = math.sqrt(max(sm_pa, 0.0) * max(sm_pb, 0.0)) / (1.0 + (dist / 20.0) ** 2)
+                    peak_p = 0.5 * (raw_pa + raw_pb)
+                    snr = 10.0 * math.log10(max(peak_p, 1e-20) / max(band_med, 1e-20))
+                    if best_pair is None or pair_sc > best_pair[0]:
+                        best_pair = (pair_sc, f_hi, f_lo, nearest_std, sep, snr)
+
+    if best_pair is not None:
+        _, f_high, f_low, snapped_shift, measured_shift, snr_db = best_pair
+        return f_high, f_low, float(snapped_shift), float(measured_shift), float(snr_db)
+
+    # Fallback: sweep fixed shift detector across all standard RTTY shifts
+    fb_best: tuple[float, float, float, float] | None = None
+    for s in STANDARD_RTTY_SHIFTS:
+        fh, fl, snr = _detect_fsk_pair(x, sample_rate, s, min_hz=min_hz, max_hz=max_hz)
+        if fb_best is None or snr > fb_best[3]:
+            fb_best = (fh, fl, s, snr)
+    assert fb_best is not None
+    fh, fl, s_std, snr = fb_best
+    return fh, fl, float(s_std), float(fh - fl), float(snr)
+
+
+def _fsk_metric_from_mixed(
+    z_high: np.ndarray,
+    z_low: np.ndarray,
+    sample_rate: int,
+    baud: float,
+) -> np.ndarray:
+    """Fast overlap-add matched envelope discriminator from pre-mixed complex basebands (>0 High, <0 Low)."""
+    spb = float(sample_rate) / float(baud)
+    win_len = max(3, int(round(0.85 * spb)))
+    if win_len % 2 == 0:
+        win_len += 1
+    kernel = np.hanning(win_len + 2)[1:-1]
+    kernel = kernel / float(np.sum(kernel))
+
+    h_re = sp_signal.oaconvolve(z_high.real, kernel, mode="same")
+    h_im = sp_signal.oaconvolve(z_high.imag, kernel, mode="same")
+    l_re = sp_signal.oaconvolve(z_low.real, kernel, mode="same")
+    l_im = sp_signal.oaconvolve(z_low.imag, kernel, mode="same")
+
+    return np.hypot(h_re, h_im) - np.hypot(l_re, l_im)
+
+
 def _fsk_quadrature_discriminator(
     x: np.ndarray,
     sample_rate: int,
@@ -875,76 +995,32 @@ def _fsk_quadrature_discriminator(
 ) -> np.ndarray:
     """Dual matched quadrature filter discriminator: > 0 for Mark (1), < 0 for Space (0)."""
     t = np.arange(x.size, dtype=np.float64) / float(sample_rate)
-    spb = float(sample_rate) / float(baud)
-    # Matched rectangular integrate-and-dump filter over ~0.85 symbol period (zero phase shift via centered convolve)
-    win_len = max(3, int(round(0.85 * spb)))
-    if win_len % 2 == 0:
-        win_len += 1
-    kernel = np.hanning(win_len + 2)[1:-1]
-    kernel = kernel / float(np.sum(kernel))
-
     z_mark = x * np.exp(-1j * 2.0 * np.pi * mark_hz * t)
     z_space = x * np.exp(-1j * 2.0 * np.pi * space_hz * t)
-
-    m_re = np.convolve(z_mark.real, kernel, mode="same")
-    m_im = np.convolve(z_mark.imag, kernel, mode="same")
-    s_re = np.convolve(z_space.real, kernel, mode="same")
-    s_im = np.convolve(z_space.imag, kernel, mode="same")
-
-    env_mark = np.hypot(m_re, m_im)
-    env_space = np.hypot(s_re, s_im)
-    return env_mark - env_space
+    return _fsk_metric_from_mixed(z_mark, z_space, sample_rate, baud)
 
 
-def decode_rtty(
-    pcm_int16: np.ndarray,
-    sample_rate: int = 12000,
-    baud: float = 45.45,
-    shift_hz: float = 170.0,
-    mark_hz: float | None = None,
-    inverted: bool = False,
+def _frame_rtty_metric(
+    metric: np.ndarray,
+    spb: float,
     stop_bits: float = 1.5,
     uos: bool = False,
-) -> dict[str, Any]:
-    """Demodulate FSK RTTY audio PCM into ASCII via 5-bit ITA2 Baudot state machine."""
-    x = _to_float_pcm(pcm_int16)
-    spb = float(sample_rate) / float(baud)
-    if x.size < int(spb * 8):
-        return {
-            "text": "",
-            "baud": float(baud),
-            "shift_hz": float(shift_hz),
-            "mark_hz": float(mark_hz or 0.0),
-            "space_hz": float((mark_hz - shift_hz) if mark_hz else 0.0),
-            "inverted": bool(inverted),
-            "chars_decoded": 0,
-            "framing_errors": 0,
-            "snr_db": 0.0,
-        }
+) -> tuple[str, list[int], int, int, float]:
+    """Decode UART-framed 5-bit ITA2 Baudot stream from discriminator metric (>0 Mark, <0 Space).
 
-    x = x - float(np.mean(x))
-    if mark_hz is None:
-        f_high, f_low, snr_db = _detect_fsk_pair(x, sample_rate, shift_hz)
-    else:
-        f_high = float(mark_hz)
-        f_low = float(mark_hz) - float(shift_hz)
-        _, _, snr_db = _detect_fsk_pair(x, sample_rate, shift_hz)
-
-    rx_mark = f_low if inverted else f_high
-    rx_space = f_high if inverted else f_low
-
-    metric = _fsk_quadrature_discriminator(x, sample_rate, rx_mark, rx_space, baud)
-
-    # Asynchronous UART-style Start (0) -> 5 LSB-first Data -> Stop (1) framer
+    Returns `(decoded_text, raw_5bit_codes, valid_frames, framing_errors, eye_margin)`.
+    """
     n = metric.size
     chars: list[str] = []
+    codes: list[int] = []
     figs_mode = False
+    valid_frames = 0
     framing_errors = 0
+    eye_samples: list[float] = []
 
-    # Wait until we have seen idle Mark before hunting first Start edge
     i = 0
     seen_mark = False
-    # Allow decoding even if signal starts immediately on mark
+    stop_off = 6.0 + 0.5 * min(float(stop_bits), 1.0)
     while i < n - int(7.0 * spb):
         if metric[i] > 0.0:
             seen_mark = True
@@ -956,7 +1032,7 @@ def decode_rtty(
 
         # Detected Mark -> Space falling edge at sample `i`
         start_mid = int(round(i + 0.5 * spb))
-        stop_sample = int(round(i + (6.0 + 0.5 * min(float(stop_bits), 1.0)) * spb))
+        stop_sample = int(round(i + stop_off * spb))
         if stop_sample >= n:
             break
 
@@ -967,9 +1043,12 @@ def decode_rtty(
 
         # Sample 5 data bits (LSB first)
         code = 0
+        bit_abs = abs(float(metric[start_mid])) + abs(float(metric[stop_sample]))
         for b in range(5):
             idx = int(round(i + (1.5 + b) * spb))
-            if metric[idx] > 0.0:
+            val = float(metric[idx])
+            bit_abs += abs(val)
+            if val > 0.0:
                 code |= 1 << b
 
         # Validate stop bit is Mark
@@ -979,6 +1058,9 @@ def decode_rtty(
             continue
 
         # Valid 5-bit ITA2 codeword!
+        valid_frames += 1
+        codes.append(code)
+        eye_samples.append(bit_abs / 7.0)
         if code == ITA2_CODE_LTRS:
             figs_mode = False
         elif code == ITA2_CODE_FIGS:
@@ -995,16 +1077,357 @@ def decode_rtty(
         seen_mark = True
 
     decoded = "".join(chars).strip()
+    if eye_samples:
+        ref_amp = float(np.percentile(np.abs(metric), 90.0)) + 1e-12
+        eye_margin = min(1.0, float(np.mean(eye_samples)) / ref_amp)
+    else:
+        eye_margin = 0.0
+    return decoded, codes, valid_frames, framing_errors, eye_margin
+
+
+def _shannon_entropy_bits(codes: list[int]) -> float:
+    """Compute Shannon entropy in bits (0.0..5.0) over 5-bit ITA2 codewords."""
+    if len(codes) < 2:
+        return 0.0
+    counts = np.bincount(np.asarray(codes, dtype=np.int64), minlength=32)
+    probs = counts[counts > 0].astype(np.float64) / float(len(codes))
+    return float(-np.sum(probs * np.log2(probs)))
+
+
+def _rtty_baud_timing_scores(
+    metric: np.ndarray,
+    sample_rate: int,
+    baud: float,
+) -> tuple[float, float, float, int]:
+    """Measure bit-transition timing concentration at `1/baud` for positive, negative, and all runs.
+
+    Returns `(pos_score, neg_score, sync_all_score, total_runs)`.
+    In 1.5-stop-bit UART RTTY, Space runs are exact integer multiples of `T = 1/baud`,
+    whereas in synchronous FSK BOTH Mark and Space runs are exact integer multiples of `T`.
+    """
+    if metric.size < 32:
+        return 0.0, 0.0, 0.0, 0
+    s = np.signbit(metric)  # True where metric < 0
+    edges = np.flatnonzero(s[:-1] != s[1:])
+    if edges.size < 4:
+        return 0.0, 0.0, 0.0, 0
+
+    m0 = np.abs(metric[edges])
+    m1 = np.abs(metric[edges + 1])
+    frac = m0 / np.maximum(m0 + m1, 1e-20)
+    crossings = edges.astype(np.float64) + frac
+    dts = np.diff(crossings) / float(sample_rate)
+    # Run `k` between crossing `k` and `k+1` has polarity of sample `edges[k] + 1`
+    run_is_neg = s[edges[:-1] + 1]
+
+    valid = (dts >= 0.005) & (dts <= 0.16)
+    dts = dts[valid]
+    run_is_neg = run_is_neg[valid]
+    if dts.size < 4:
+        return 0.0, 0.0, 0.0, int(dts.size)
+
+    bit_t = 1.0 / float(baud)
+
+    def _score_runs(runs: np.ndarray) -> float:
+        if runs.size < 3:
+            return 0.0
+        ratios = runs / bit_t
+        nearest_k = np.maximum(1.0, np.round(ratios))
+        err = np.abs(ratios - nearest_k)
+        align = float(np.mean(np.exp(-((err / 0.15) ** 2))))
+        min_q = float(np.percentile(runs, 15.0))
+        fund = math.exp(-(((min_q / bit_t) - 1.0) / 0.22) ** 2)
+        return 0.65 * align + 0.35 * fund
+
+    pos_runs = dts[~run_is_neg]
+    neg_runs = dts[run_is_neg]
+    return _score_runs(pos_runs), _score_runs(neg_runs), _score_runs(dts), int(dts.size)
+
+
+def _rtty_text_readability(text: str, codes: list[int]) -> tuple[float, float]:
+    """Score decoded RTTY text readability (0..1) and clean alnum+space ratio (0..1)."""
+    if not text or not codes:
+        return 0.0, 0.0
+    n_chars = len(text)
+    clean_cnt = sum(1 for ch in text if ch in _RTTY_CLEAN_CHARS)
+    alnum_sp_cnt = sum(1 for ch in text if ch in _RTTY_CORE_ALNUM_SPACE)
+    noise_cnt = sum(1 for ch in text if ch in _RTTY_FIGS_NOISE_CHARS)
+    alpha_chars = [ch for ch in text if "A" <= ch <= "Z"]
+
+    clean_ratio = float(clean_cnt) / float(n_chars)
+    alnum_ratio = float(alnum_sp_cnt) / float(n_chars)
+    noise_ratio = float(noise_cnt) / float(n_chars)
+
+    nul_ratio = sum(1 for c in codes if c == 0x00) / float(len(codes))
+    shift_ratio = sum(1 for c in codes if c in (ITA2_CODE_LTRS, ITA2_CODE_FIGS)) / float(len(codes))
+
+    # Penalize stuck single-char gibberish runs (e.g. "TTTTTTT" or ";;;;;;;")
+    max_run = 1
+    cur_run = 1
+    for idx in range(1, n_chars):
+        if text[idx] == text[idx - 1] and text[idx] != " ":
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 1
+    rep_penalty = 0.25 if (n_chars >= 6 and max_run >= max(5, int(0.45 * n_chars))) else 0.0
+
+    # Gentle vowel sanity check on longer alphabetic sequences (counts Y for "RYRY")
+    vowel_adj = 0.0
+    if len(alpha_chars) >= 8:
+        v_ratio = sum(1 for ch in alpha_chars if ch in _RTTY_VOWELS) / float(len(alpha_chars))
+        if 0.14 <= v_ratio <= 0.65:
+            vowel_adj = 0.08
+        elif v_ratio < 0.06:
+            vowel_adj = -0.15
+
+    shift_penalty = max(0.0, shift_ratio - 0.35) * 0.8
+    score = (
+        0.55 * clean_ratio
+        + 0.37 * alnum_ratio
+        - 0.65 * noise_ratio
+        - 0.60 * nul_ratio
+        - shift_penalty
+        - rep_penalty
+        + vowel_adj
+    )
+    return max(0.0, min(1.0, score)), alnum_ratio
+
+
+def decode_rtty(
+    pcm_int16: np.ndarray,
+    sample_rate: int = 12000,
+    baud: float = 45.45,
+    shift_hz: float = 170.0,
+    mark_hz: float | None = None,
+    inverted: bool = False,
+    stop_bits: float = 1.5,
+    uos: bool = False,
+    auto_tune: bool = False,
+) -> dict[str, Any]:
+    """Demodulate FSK RTTY audio PCM into ASCII via 5-bit ITA2 Baudot state machine.
+
+    When `auto_tune=True`, automatically measures twin FSK shift (snapping to 170/425/450/850 Hz
+    while retaining exact measured mark/space frequencies), searches `(baud, inverted)` across
+    `(45.45, 50.0, 75.0) x (False, True)`, reports `recommended_params`, and honestly flags
+    strong synchronous or encrypted military FSK traffic (e.g., KG-84 / STANAG 4481).
+    """
+    x = _to_float_pcm(pcm_int16)
+    min_spb = float(sample_rate) / (75.0 if auto_tune else float(baud))
+    if x.size < int(min_spb * 8):
+        return {
+            "text": "",
+            "baud": float(baud),
+            "shift_hz": float(shift_hz),
+            "mark_hz": float(mark_hz or 0.0),
+            "space_hz": float((mark_hz - shift_hz) if mark_hz else 0.0),
+            "inverted": bool(inverted),
+            "chars_decoded": 0,
+            "framing_errors": 0,
+            "framing_error_rate": 1.0,
+            "entropy_bits": 0.0,
+            "score": 0.0,
+            "snr_db": 0.0,
+            "auto_tuned": bool(auto_tune),
+            "likely_encrypted_or_sync": False,
+            "auto_tune_note": None,
+            "recommended_params": {
+                "baud": float(baud),
+                "shift_hz": float(shift_hz),
+                "inverted": bool(inverted),
+            },
+        }
+
+    x = x - float(np.mean(x))
+
+    if not auto_tune:
+        spb = float(sample_rate) / float(baud)
+        if mark_hz is None:
+            f_high, f_low, snr_db = _detect_fsk_pair(x, sample_rate, shift_hz)
+        else:
+            f_high = float(mark_hz)
+            f_low = float(mark_hz) - float(shift_hz)
+            _, _, snr_db = _detect_fsk_pair(x, sample_rate, shift_hz)
+
+        rx_mark = f_low if inverted else f_high
+        rx_space = f_high if inverted else f_low
+        metric = _fsk_quadrature_discriminator(x, sample_rate, rx_mark, rx_space, baud)
+        decoded, codes, valid_frames, framing_errors, eye_margin = _frame_rtty_metric(
+            metric, spb, stop_bits=stop_bits, uos=uos
+        )
+        total_attempts = valid_frames + framing_errors
+        fer = (float(framing_errors) / float(total_attempts)) if total_attempts > 0 else (0.0 if valid_frames else 1.0)
+        entropy_bits = _shannon_entropy_bits(codes)
+        readability, _ = _rtty_text_readability(decoded, codes)
+        score = round(
+            (0.45 * (1.0 - fer) + 0.40 * readability + 0.15 * eye_margin)
+            * (0.35 + 0.65 * min(1.0, valid_frames / 6.0)),
+            4,
+        )
+        return {
+            "text": decoded,
+            "baud": float(baud),
+            "shift_hz": float(shift_hz),
+            "mark_hz": round(rx_mark, 1),
+            "space_hz": round(rx_space, 1),
+            "inverted": bool(inverted),
+            "chars_decoded": len(decoded),
+            "framing_errors": framing_errors,
+            "framing_error_rate": round(fer, 4),
+            "entropy_bits": round(entropy_bits, 3),
+            "score": score,
+            "snr_db": round(snr_db, 1),
+            "auto_tuned": False,
+            "likely_encrypted_or_sync": False,
+            "auto_tune_note": None,
+            "recommended_params": {
+                "baud": float(baud),
+                "shift_hz": float(shift_hz),
+                "inverted": bool(inverted),
+            },
+        }
+
+    # --- Adaptive Self-Tuning RTTY ---
+    # 1. Measure exact twin FSK tones and snap shift to standard 170 / 425 / 450 / 850 Hz
+    f_high, f_low, snapped_shift, measured_shift, snr_db = _detect_fsk_pair_auto(x, sample_rate)
+
+    # 2. Mix complex basebands ONCE and evaluate 3 bauds x 2 polarities via fast OLA matched filter
+    t = np.arange(x.size, dtype=np.float64) / float(sample_rate)
+    z_high = x * np.exp(-1j * 2.0 * np.pi * f_high * t)
+    z_low = x * np.exp(-1j * 2.0 * np.pi * f_low * t)
+
+    candidates: list[dict[str, Any]] = []
+    baud_sync_scores: dict[float, float] = {}
+
+    for cand_baud in STANDARD_RTTY_BAUDS:
+        cand_spb = float(sample_rate) / float(cand_baud)
+        if x.size < int(cand_spb * 8):
+            continue
+        metric_norm = _fsk_metric_from_mixed(z_high, z_low, sample_rate, cand_baud)
+        pos_t_sc, neg_t_sc, sync_t_sc, n_runs = _rtty_baud_timing_scores(metric_norm, sample_rate, cand_baud)
+        baud_sync_scores[cand_baud] = sync_t_sc
+
+        for cand_inv in (False, True):
+            m_oriented = -metric_norm if cand_inv else metric_norm
+            space_t_sc = pos_t_sc if cand_inv else neg_t_sc
+            decoded, codes, valid_frames, ferr, eye_margin = _frame_rtty_metric(
+                m_oriented, cand_spb, stop_bits=stop_bits, uos=uos
+            )
+            total_attempts = valid_frames + ferr
+            fer = (float(ferr) / float(total_attempts)) if total_attempts > 0 else 1.0
+            framing_validity = 1.0 - fer
+            entropy_bits = _shannon_entropy_bits(codes)
+            readability, alnum_ratio = _rtty_text_readability(decoded, codes)
+            len_conf = min(1.0, float(valid_frames) / 6.0)
+
+            cand_score = (
+                0.36 * framing_validity
+                + 0.30 * readability
+                + 0.24 * space_t_sc
+                + 0.10 * eye_margin
+            ) * (0.35 + 0.65 * len_conf)
+
+            candidates.append(
+                {
+                    "baud": float(cand_baud),
+                    "inverted": bool(cand_inv),
+                    "text": decoded,
+                    "codes": codes,
+                    "valid_frames": valid_frames,
+                    "framing_errors": ferr,
+                    "framing_error_rate": fer,
+                    "entropy_bits": entropy_bits,
+                    "readability": readability,
+                    "alnum_ratio": alnum_ratio,
+                    "space_timing_score": space_t_sc,
+                    "sync_timing_score": sync_t_sc,
+                    "runs": n_runs,
+                    "score": cand_score,
+                }
+            )
+
+    if not candidates:
+        return {
+            "text": "",
+            "baud": float(baud),
+            "shift_hz": float(snapped_shift),
+            "measured_shift_hz": round(measured_shift, 1),
+            "mark_hz": round(f_high, 1),
+            "space_hz": round(f_low, 1),
+            "inverted": False,
+            "chars_decoded": 0,
+            "framing_errors": 0,
+            "framing_error_rate": 1.0,
+            "entropy_bits": 0.0,
+            "score": 0.0,
+            "snr_db": round(snr_db, 1),
+            "auto_tuned": True,
+            "likely_encrypted_or_sync": False,
+            "auto_tune_note": f"Auto-locked {baud:g} bd / {snapped_shift:g} Hz (NORM)",
+            "recommended_params": {
+                "baud": float(baud),
+                "shift_hz": float(snapped_shift),
+                "inverted": False,
+            },
+        }
+
+    best = max(candidates, key=lambda c: c["score"])
+
+    # 3. Honest Encrypted / Synchronous Military FSK Detector (e.g. KG-84 / STANAG 4481 / NSS 75/850)
+    likely_encrypted_or_sync = bool(
+        snr_db >= 18.0
+        and snapped_shift >= 425.0
+        and (
+            best["framing_error_rate"] >= 0.25
+            or (best["entropy_bits"] >= 4.3 and best["readability"] < 0.72)
+        )
+    )
+
+    if likely_encrypted_or_sync:
+        # On synchronous/encrypted FSK without UART framing, bit-transition timing identifies exact baud!
+        best_sync_baud = max(baud_sync_scores, key=lambda b: baud_sync_scores[b])
+        win_baud = float(best_sync_baud) if baud_sync_scores.get(best_sync_baud, 0.0) >= 0.40 else float(best["baud"])
+        win_inv = False
+        rx_mark = f_high
+        rx_space = f_low
+        out_text = ""
+        auto_tune_note = (
+            f"Locked {win_baud:g} bd / {snapped_shift:g} Hz FSK — synchronous or encrypted "
+            "military traffic (e.g., KG-84 / STANAG 4481)"
+        )
+    else:
+        win_baud = float(best["baud"])
+        win_inv = bool(best["inverted"])
+        rx_mark = f_low if win_inv else f_high
+        rx_space = f_high if win_inv else f_low
+        out_text = str(best["text"])
+        auto_tune_note = (
+            f"Auto-locked {win_baud:g} bd / {snapped_shift:g} Hz ({'INV' if win_inv else 'NORM'})"
+        )
+
     return {
-        "text": decoded,
-        "baud": float(baud),
-        "shift_hz": float(shift_hz),
+        "text": out_text,
+        "baud": win_baud,
+        "shift_hz": float(snapped_shift),
+        "measured_shift_hz": round(measured_shift, 1),
         "mark_hz": round(rx_mark, 1),
         "space_hz": round(rx_space, 1),
-        "inverted": bool(inverted),
-        "chars_decoded": len(decoded),
-        "framing_errors": framing_errors,
+        "inverted": win_inv,
+        "chars_decoded": len(out_text),
+        "framing_errors": int(best["framing_errors"]),
+        "framing_error_rate": round(float(best["framing_error_rate"]), 4),
+        "entropy_bits": round(float(best["entropy_bits"]), 3),
+        "score": round(float(best["score"]), 4),
         "snr_db": round(snr_db, 1),
+        "auto_tuned": True,
+        "likely_encrypted_or_sync": likely_encrypted_or_sync,
+        "auto_tune_note": auto_tune_note,
+        "recommended_params": {
+            "baud": win_baud,
+            "shift_hz": float(snapped_shift),
+            "inverted": win_inv,
+        },
     }
 
 
@@ -1762,6 +2185,7 @@ def decode_psk31(
         "baud": float(baud),
         "chars_decoded": len(decoded),
         "phase_snr_db": round(phase_snr_db, 1),
+        "recommended_params": {"carrier_hz": round(fc, 2)},
     }
 
 
@@ -2580,14 +3004,18 @@ def classify_signal(
     off_fraction = float(np.mean(env_s < 0.25 * float(np.percentile(env_s, 95.0))))
 
     # Band-energy check for Bell 202 AFSK 1200 (1200 / 2200 Hz CPFSK, h=0.833)
+    # Require mid-band CPFSK overlap energy and exclude razor-sharp 850 Hz military RTTY twin peaks
     total_e = float(np.sum(bp)) + 1e-24
     bell_band_frac = float(np.sum(bp[(bf >= 900.0) & (bf <= 2650.0)])) / total_e
     bell_mark_frac = float(np.sum(bp[(bf >= 1000.0) & (bf <= 1450.0)])) / total_e
+    bell_mid_frac = float(np.sum(bp[(bf >= 1500.0) & (bf <= 1900.0)])) / total_e
     bell_space_frac = float(np.sum(bp[(bf >= 1950.0) & (bf <= 2450.0)])) / total_e
     is_bell202_band = (
         bell_band_frac >= 0.78
         and bell_mark_frac >= 0.12
         and bell_space_frac >= 0.18
+        and bell_mid_frac >= 0.08
+        and not (fsk_shift_hz is not None and 780.0 <= fsk_shift_hz <= 920.0)
         and mod_index < 0.28
         and bw_20db >= 900.0
         and bw_6db < 1300.0
@@ -2922,6 +3350,7 @@ def decode_audio(
         )
         decoded_text = res["text"]
     elif resolved_mode == "rtty":
+        use_auto_tune = True if m == "auto" else bool(p.get("auto_tune", True))
         res = decode_rtty(
             pcm_int16,
             sample_rate=sample_rate,
@@ -2931,6 +3360,7 @@ def decode_audio(
             inverted=bool(p.get("inverted", p.get("invert", False))),
             stop_bits=float(p.get("stop_bits") or 1.5),
             uos=bool(p.get("uos", False)),
+            auto_tune=use_auto_tune,
         )
         decoded_text = res["text"]
     elif resolved_mode == "navtex":

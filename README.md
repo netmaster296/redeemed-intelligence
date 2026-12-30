@@ -16,6 +16,9 @@ Built on **Python 3.13 / FastAPI / SQLite** and **React / TypeScript / MapLibre 
 ### Decluttered 2-Row Tuner, Wideband 0–64 MHz Auto-Switch & Direct Passband Control
 ![Live 40 MHz Auto-Switched Web-888 Waterfall and Decluttered Tuner](docs/screenshots/wideband_42mhz_passband.png)
 
+### Dynamic Aircraft ATC Sector Resolver & Live VHF/HF Audio Correlation
+![Dynamic Aircraft ATC Sector Frequencies, Live VHF SDR LOS & HF VOLMET](docs/screenshots/aircraft_atc.png)
+
 ### Resizable Live-Caption Decoder Dock & Real-Time Multi-Language Translation
 ![Resizable Right Dock with Live Translated Radio Captions](docs/screenshots/live_captions_dock.png)
 
@@ -25,14 +28,14 @@ Built on **Python 3.13 / FastAPI / SQLite** and **React / TypeScript / MapLibre 
 
 ### 1. Live Global Full-Spectrum RF Analyzer (`backend/modules/rf/`, `frontend/src/modules/rf/`)
 - **Federated Global SDR Network**: Live directory of **969+ global receivers** across KiwiSDR, wideband **Web-888 (0–64 MHz)**, downconverted VHF-Low/2m nodes, PhantomSDR/WebSDR federation, and user-added SQLite custom receivers — with **4-card Mission Launcher** on standby, automatic **Web-888 / Open-API long-lived receiver prioritization**, live handshake band verification (skipping stale-directory nodes), **1-click out-of-band SDR auto-switch**, 8-SDR auto-failover, and **Auto-Hop**.
-- **60 FPS Binary WebSocket Streaming (`/ws/rf/stream`)**: Direct paired `W/F` waterfall (4,120-byte float32 dBm frames) + `SND` audio (12 kHz little-endian int16 PCM + calibrated S-meter) with DPR-scaled FFT/Waterfall canvas, decluttered 2-row tuner bar (`Presets ▾` and `DSP & Tools ▾` popovers, smart mode hints, keyboard shortcuts `?` / `[` `]` / `Esc`), **direct click-and-drag passband skirt & VFO tuning**, **interactive audio passband STFT bar**, jitter-buffered Web Audio playback, live WAV recording, PNG snapshots, and an explicit full-spectrum simulated signal generator.
+- **60 FPS Binary WebSocket Streaming (`/ws/rf/stream`)**: Direct paired `W/F` waterfall (4,120-byte float32 dBm frames) + `SND` audio (12 kHz little-endian int16 PCM + calibrated S-meter) with DPR-scaled FFT/Waterfall canvas, decluttered 2-row tuner bar featuring a **Row 1 Master Volume Capsule (`VOL %` / `MUTE`)** directly beside `Presets ▾` and `DECODE` (plus `DSP & Tools ▾` popover, smart mode hints, keyboard shortcuts `M` / `?` / `[` `]` / `Esc`), **direct click-and-drag passband skirt & VFO tuning**, **interactive audio passband STFT bar**, jitter-buffered Web Audio playback, live WAV recording, PNG snapshots, and an explicit full-spectrum simulated signal generator.
 - **3 Hz – 300 GHz Full-Spectrum Intelligence**: Gapless 11-band ITU allocation database (ELF through EHF), 104+ OSINT & Radio Astronomy sub-allocations (including **Jupiter Decametric Emissions / Radio JOVE 20.1 MHz & 40 MHz**, **6m 50–54 MHz**, HFGCS, VOLMET, Airband, Marine VHF, ADS-B, QO-100), live **SatNOGS** ground stations & active orbital transmitters, live **EiBi** shortwave schedule (`on_air_now` UTC tracking), curated global repeaters + CHIRP/RepeaterBook CSV import + RepeaterBook API connector, and spatial nearest-SDR matching (HF skywave vs VHF/UHF line-of-sight).
 
 ### 2. Universal 14-Mode Pure-DSP Radio Decoders, Live Whisper STT & 58-Language Translator (`backend/modules/decoders/`)
 Every digital/analog decoder mathematically demodulates real PCM audio waveforms (verified by synthetic-to-decoded roundtrip tests):
 - **CW / Morse** — Live-HF hardened with sliding-window QSB fading AGC, QRN impulse static blanker, automatic pitch tracking (300–1300 Hz), WPM estimation, and ITU prosigns (`<AR>`, `<SK>`, `<BT>`, `<KN>`).
 - **2G ALE (MIL-STD-188-141A)** — 8-FSK (750–2500 Hz, 125 sym/s), Gray demapping, de-interleaving, extended **Golay(24,12)** 3-bit FEC, and 24-bit word unpacking (`TO`/`TIS`/`TWAS`/`AMD`).
-- **RTTY (ITA2 Baudot)** — 45.45/50/75 baud, 170/425/850 Hz shift, normal/inverted polarity.
+- **Adaptive Self-Tuning RTTY (ITA2 Baudot, `Auto-Tune`)** — Automatic `170 / 425 / 450 / 850 Hz` shift detection, `45.45 / 50 / 75 bd × NORM/INV` auto-lock with cross-mode `recommended_params` (also emitted for CW, PSK31, time signals, and WSPR/FT8), and honest flagging of strong synchronous or encrypted military FSK (e.g., KG-84 / STANAG 4481) without printing Baudot garbage.
 - **NAVTEX / SITOR-B** — 100 baud, 170 Hz shift, CCIR-476 constant-weight DX/RX FEC.
 - **PSK31 (BPSK31)** — 31.25 baud carrier tracking, differential phase demodulation, G3PLX Varicode.
 - **AFSK1200 / APRS / AX.25** — Bell 202 FSK, NRZI, HDLC unstuffing, CRC-16/X.25 FCS verification.
@@ -47,7 +50,7 @@ Every digital/analog decoder mathematically demodulates real PCM audio waveforms
 
 ### 3. Live Multi-Map OSINT Overlays (`backend/modules/osint/`, `frontend/src/components/map/`)
 - **Zero-Key ESRI Base Maps**: Instant switching across Dark Tactical, Satellite, Topographic, and Light Street with collapsible layer controls and opacity sliders.
-- **Military & Civil Aviation (`/api/osint/aircraft`)**: Live `adsb.lol` global military, regional area, LADD, PIA, and emergency squawk aircraft with 1-click HFGCS / Airband Guard / ADS-B RF correlation.
+- **Military & Civil Aviation + Dynamic ATC Sector Resolver (`/api/osint/aircraft`, `/api/osint/aircraft/atc`)**: Live `adsb.lol` global military, regional area, LADD, PIA, and emergency squawk aircraft paired with real-time **Dynamic Aircraft ATC Sector & Live Audio** — resolving nearest OurAirports tower/approach/ATIS frequencies, ARTCC/FIR en-route sectors, solar-aware HF VOLMET/MWARA & military HFGCS channels, live VHF SDR line-of-sight availability checks, and direct LiveATC links.
 - **Maritime AIS Vessels (`/api/osint/vessels`)**: Live Digitraffic AIS vessel positions & metadata enrichment (plus optional `aisstream_api_key` setting) with Marine Ch16 / GMDSS RF correlation.
 - **Conflict, Thermal & Seismic Events (`/api/osint/events`)**: Live GDELT 2.0 global conflict archive, NASA EONET v3 wildfires/volcanoes/storms, and USGS M2.5+ earthquakes.
 - **Orbital Satellites (`/api/osint/satellites`)**: Live CelesTrak OMM GP feeds propagated in real time via **SGP4** + 90-minute antimeridian-safe ground tracks + visibility horizon footprints + SatNOGS downlink transponders.
@@ -168,7 +171,7 @@ Optional backend environment variables:
 | **Platform, Geo & Telemetry** | `GET /api/health`, `GET /api/platform/modules`, `GET /api/geo/terminator`, `GET /api/geo/range-rings`, `GET/POST /api/bookmarks`, `DELETE /api/bookmarks/{id}`, `GET /api/bookmarks/export?format=json\|csv`, `GET/PUT /api/settings`, `GET /api/telemetry/live`, `POST /api/telemetry/client`, `POST /api/telemetry/clear` |
 | **RF & SDR Streaming** | `GET /api/rf/receivers`, `POST/DELETE /api/rf/receivers/custom`, `POST /api/rf/receivers/refresh`, `GET /api/rf/satnogs/{stations,transmitters}`, `GET /api/rf/eibi`, `GET /api/rf/spectrum/{bands,identify}`, `GET/POST/DELETE /api/rf/repeaters`, `POST /api/rf/repeaters/import-csv`, `GET /api/rf/repeaters/repeaterbook`, `GET /api/rf/match`, `WS /ws/rf/stream` |
 | **DSP Decoders & Translator** | `GET /api/decoders/modes`, `POST /api/decoders/decode`, `POST /api/decoders/test-signal`, `WS /ws/decoders/live`, `POST /api/translate`, `POST /api/translate/batch`, `GET /api/translate/languages` |
-| **Multi-Domain OSINT** | `GET /api/osint/summary`, `GET /api/osint/aircraft`, `GET /api/osint/vessels`, `GET /api/osint/events`, `GET /api/osint/satellites`, `GET /api/osint/satellites/{norad_id}/track`, `GET /api/osint/cables` |
+| **Multi-Domain OSINT** | `GET /api/osint/summary`, `GET /api/osint/aircraft`, `GET /api/osint/aircraft/atc`, `GET /api/osint/vessels`, `GET /api/osint/events`, `GET /api/osint/satellites`, `GET /api/osint/satellites/{norad_id}/track`, `GET /api/osint/cables` |
 | **Public Intelligence** | `GET /api/intel/releases`, `GET /api/intel/sources`, `POST /api/intel/refresh` |
 
 ---

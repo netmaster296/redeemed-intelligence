@@ -527,6 +527,9 @@ export const SpectrumAnalyzer: React.FC = () => {
     detectedLang?: string;
     langProb?: number;
     sttModel?: string;
+    autoTuneNote?: string;
+    likelyEncrypted?: boolean;
+    rttySummary?: string;
   }>({});
   const [quickImage, setQuickImage] = useState<{
     b64: string;
@@ -1342,16 +1345,19 @@ export const SpectrumAnalyzer: React.FC = () => {
       const cfg = quickConfigRef.current;
       const curFreq = latestRef.current.tunedFreqHz;
       quickLastConfigFreqRef.current = curFreq;
+      const buildQuickParams = (m: QuickDecodeMode, lang: string): Record<string, unknown> => {
+        if (m === 'auto') return { language: lang, auto_tune: true };
+        if (m === 'voice_stt') return { language: lang };
+        if (m === 'rtty') return { auto_tune: true };
+        return {};
+      };
       ws.send(
         JSON.stringify({
           type: 'config',
           mode: cfg.mode,
           sample_rate: quickSampleRateRef.current || 12000,
           freq_hz: curFreq,
-          params:
-            cfg.mode === 'voice_stt' || cfg.mode === 'auto'
-              ? { language: cfg.sourceLang }
-              : {},
+          params: buildQuickParams(cfg.mode, cfg.sourceLang),
           auto_translate: cfg.translate,
           target_lang: 'en',
           source_lang: cfg.sourceLang,
@@ -1400,6 +1406,43 @@ export const SpectrumAnalyzer: React.FC = () => {
                 ? meta.language.trim()
                 : eibiLang;
 
+        const rec =
+          meta?.recommended_params && typeof meta.recommended_params === 'object'
+            ? (meta.recommended_params as Record<string, unknown>)
+            : undefined;
+        const rttyBaudVal =
+          typeof rec?.baud === 'number'
+            ? rec.baud
+            : typeof meta?.baud === 'number'
+              ? meta.baud
+              : undefined;
+        const rttyShiftVal =
+          typeof rec?.shift_hz === 'number'
+            ? rec.shift_hz
+            : typeof meta?.shift_hz === 'number'
+              ? meta.shift_hz
+              : undefined;
+        const rttyInvVal =
+          typeof rec?.inverted === 'boolean'
+            ? rec.inverted
+            : typeof meta?.inverted === 'boolean'
+              ? meta.inverted
+              : undefined;
+        const isEncVal =
+          typeof meta?.likely_encrypted_or_sync === 'boolean'
+            ? meta.likely_encrypted_or_sync
+            : undefined;
+        const autoNoteVal =
+          typeof meta?.auto_tune_note === 'string' && meta.auto_tune_note.trim()
+            ? meta.auto_tune_note.trim()
+            : undefined;
+        const rttySummaryNext =
+          rttyBaudVal !== undefined && rttyShiftVal !== undefined
+            ? `${rttyBaudVal}bd/${Math.round(rttyShiftVal)}Hz${
+                rttyInvVal && !isEncVal ? ' INV' : ''
+              }`
+            : undefined;
+
         setQuickHud((prev) => ({
           toneHz:
             typeof meta?.tone_hz === 'number'
@@ -1430,6 +1473,9 @@ export const SpectrumAnalyzer: React.FC = () => {
             typeof meta?.model === 'string' && meta.model.trim()
               ? meta.model.trim()
               : prev.sttModel,
+          autoTuneNote: autoNoteVal ?? prev.autoTuneNote,
+          likelyEncrypted: isEncVal ?? prev.likelyEncrypted,
+          rttySummary: rttySummaryNext ?? prev.rttySummary,
         }));
 
         const activeMode = quickConfigRef.current.mode;
@@ -1621,9 +1667,13 @@ export const SpectrumAnalyzer: React.FC = () => {
         sample_rate: quickSampleRateRef.current || 12000,
         freq_hz: curFreq,
         params:
-          quickDecodeMode === 'voice_stt' || quickDecodeMode === 'auto'
-            ? { language: quickDecodeSourceLang }
-            : {},
+          quickDecodeMode === 'auto'
+            ? { language: quickDecodeSourceLang, auto_tune: true }
+            : quickDecodeMode === 'voice_stt'
+              ? { language: quickDecodeSourceLang }
+              : quickDecodeMode === 'rtty'
+                ? { auto_tune: true }
+                : {},
         auto_translate: quickDecodeTranslate,
         target_lang: 'en',
         source_lang: quickDecodeSourceLang,
@@ -1657,9 +1707,13 @@ export const SpectrumAnalyzer: React.FC = () => {
         sample_rate: quickSampleRateRef.current || 12000,
         freq_hz: tunedFreqHz,
         params:
-          cfg.mode === 'voice_stt' || cfg.mode === 'auto'
-            ? { language: cfg.sourceLang }
-            : {},
+          cfg.mode === 'auto'
+            ? { language: cfg.sourceLang, auto_tune: true }
+            : cfg.mode === 'voice_stt'
+              ? { language: cfg.sourceLang }
+              : cfg.mode === 'rtty'
+                ? { auto_tune: true }
+                : {},
         auto_translate: cfg.translate,
         target_lang: 'en',
         source_lang: cfg.sourceLang,
@@ -2452,19 +2506,25 @@ export const SpectrumAnalyzer: React.FC = () => {
   return (
     <div className="relative flex flex-col h-full w-full min-h-0 bg-desk text-ink select-none overflow-hidden">
       {/* ===================================================================
-          ROW 1: PRIMARY MISSION BAR (Status + Auto-Connect + Presets + Live Decode + DSP & Tools)
+          ROW 1: PRIMARY MISSION BAR (Status + Auto-Connect + Volume + Presets + Live Decode + DSP & Tools)
          =================================================================== */}
-      <div className="flex items-center justify-between gap-1.5 px-2 py-1 border-b border-rule bg-paper overflow-x-auto shrink-0">
+      <div
+        data-testid="rf-mission-row"
+        className="flex items-center justify-between gap-1 2xl:gap-1.5 px-1.5 2xl:px-2 py-1 border-b border-rule bg-paper overflow-x-auto shrink-0"
+      >
         {/* Left: Honest Live/Sim/Error Status Badge + Primary Auto-Connect CTA + Stop */}
-        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+        <div className="flex items-center gap-1 2xl:gap-1.5 min-w-0 shrink-0">
           {streamState === 'connected' && !isSimulated && (
-            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-forest bg-forest-bg text-forest text-[11px] font-mono-num font-semibold max-w-[230px] xl:max-w-[300px]">
+            <div
+              className="inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded border border-forest bg-forest-bg text-forest text-[10px] 2xl:text-[11px] font-mono-num font-semibold max-w-[115px] 2xl:max-w-[260px]"
+              title={`LIVE RF · ${activeStreamReceiver?.name ?? 'KiwiSDR'}`}
+            >
               <span className="w-2 h-2 rounded-full bg-forest animate-pulse shrink-0" />
               <span className="truncate">
                 LIVE RF · {activeStreamReceiver?.name ?? 'KiwiSDR'}
               </span>
               {activeStreamReceiver?.snr_hf != null && (
-                <span className="text-[10px] opacity-80 shrink-0">
+                <span className="hidden 2xl:inline text-[10px] opacity-80 shrink-0">
                   {activeStreamReceiver.snr_hf}dB
                 </span>
               )}
@@ -2473,34 +2533,34 @@ export const SpectrumAnalyzer: React.FC = () => {
 
           {isSimulated && (streamState === 'connected' || streamState === 'connecting') && (
             <div
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-gold bg-paper-alt text-gold text-[11px] font-mono-num font-bold tracking-tight"
+              className="inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded border border-gold bg-paper-alt text-gold text-[10px] 2xl:text-[11px] font-mono-num font-bold tracking-tight"
               title="SIMULATED TEST SIGNAL (OFFLINE/FULL-SPECTRUM SYNTH)"
             >
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden xl:inline">
+              <Sparkles className="w-3 h-3 shrink-0" />
+              <span className="hidden 2xl:inline">
                 SIMULATED TEST SIGNAL (OFFLINE/FULL-SPECTRUM SYNTH)
               </span>
-              <span className="xl:hidden">SIMULATED SYNTH</span>
+              <span className="2xl:hidden">SYNTH TEST</span>
             </div>
           )}
 
           {streamState === 'connecting' && !isSimulated && (
             <div
               data-testid="autoconnect-progress"
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-brass bg-paper-alt text-gold text-[11px] font-mono-num max-w-[260px] xl:max-w-[340px]"
+              className="inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded border border-brass bg-paper-alt text-gold text-[10px] 2xl:text-[11px] font-mono-num max-w-[140px] 2xl:max-w-[300px]"
             >
               <span className="w-2 h-2 rounded-full bg-gold animate-ping shrink-0" />
               <span className="truncate">
                 {autoConnectProgress
-                  ? `Auto-Connect ${autoConnectProgress.attempt}/${autoConnectProgress.total} · ${autoConnectProgress.currentName}`
-                  : `CONNECTING · ${activeStreamReceiver?.name ?? 'Global SDR'}...`}
+                  ? `Auto ${autoConnectProgress.attempt}/${autoConnectProgress.total} · ${autoConnectProgress.currentName}`
+                  : `CONNECTING · ${activeStreamReceiver?.name ?? 'SDR'}...`}
               </span>
             </div>
           )}
 
           {streamState === 'error' && (
-            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-crimson bg-crimson-bg text-crimson text-[11px] font-mono-num max-w-[300px] xl:max-w-[420px]">
-              <WifiOff className="w-3.5 h-3.5 shrink-0" />
+            <div className="inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded border border-crimson bg-crimson-bg text-crimson text-[10px] 2xl:text-[11px] font-mono-num max-w-[165px] 2xl:max-w-[340px]">
+              <WifiOff className="w-3 h-3 shrink-0" />
               <span className="truncate" title={streamError ?? 'Stream failed'}>
                 {streamError ?? 'Stream failed'}
               </span>
@@ -2509,16 +2569,16 @@ export const SpectrumAnalyzer: React.FC = () => {
                 data-testid="next-live-sdr-btn"
                 onClick={handleAutoConnectBest}
                 disabled={autoConnecting || Boolean(autoConnectProgress)}
-                className="shrink-0 ml-1 px-1.5 py-0.5 rounded bg-gold text-[var(--gold-fg)] text-[10px] font-semibold hover:brightness-110 disabled:opacity-60 transition"
+                className="shrink-0 ml-0.5 px-1 py-0.5 rounded bg-gold text-[var(--gold-fg)] text-[9.5px] font-semibold hover:brightness-110 disabled:opacity-60 transition"
                 title="Skip the failed SDR URL and connect to the next best live receiver"
               >
-                Next Live SDR
+                Next SDR
               </button>
             </div>
           )}
 
           {streamState === 'disconnected' && (
-            <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded border border-rule bg-desk text-muted text-[11px] font-mono-num">
+            <div className="inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded border border-rule bg-desk text-muted text-[10px] 2xl:text-[11px] font-mono-num">
               <span className="w-2 h-2 rounded-full bg-muted/60 shrink-0" />
               <span>STANDBY</span>
             </div>
@@ -2530,23 +2590,30 @@ export const SpectrumAnalyzer: React.FC = () => {
             data-testid="autoconnect-btn"
             onClick={handleAutoConnectBest}
             disabled={autoConnecting || Boolean(autoConnectProgress)}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-gold text-[var(--gold-fg)] hover:brightness-110 disabled:opacity-60 transition shrink-0"
+            className="inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded text-[10px] 2xl:text-[11px] font-semibold bg-gold text-[var(--gold-fg)] hover:brightness-110 disabled:opacity-60 transition shrink-0"
             title={
               targetPin
                 ? `Connects nearest drop-free SDR covering tuned freq around map pin (${targetPin.lat.toFixed(1)}, ${targetPin.lon.toFixed(1)})`
                 : `Connects nearest drop-free SDR covering tuned freq around map center (${mapCenter.lat.toFixed(1)}, ${mapCenter.lon.toFixed(1)})`
             }
           >
-            <Zap className="w-3 h-3" />
-            {autoConnectProgress
-              ? `Failover ${autoConnectProgress.attempt}/${autoConnectProgress.total}...`
-              : autoConnecting
-                ? 'Hunting SDR...'
-                : streamState === 'error'
-                  ? 'Try Next SDR'
-                  : targetPin
-                    ? 'Auto-Connect Near Target'
-                    : 'Auto-Connect Near Map'}
+            <Zap className="w-3 h-3 shrink-0" />
+            {autoConnectProgress ? (
+              <span>
+                Failover {autoConnectProgress.attempt}/{autoConnectProgress.total}...
+              </span>
+            ) : autoConnecting ? (
+              <span>Hunting...</span>
+            ) : streamState === 'error' ? (
+              <span>Next SDR</span>
+            ) : (
+              <>
+                <span className="hidden 2xl:inline">
+                  {targetPin ? 'Auto-Connect Near Target' : 'Auto-Connect Near Map'}
+                </span>
+                <span className="2xl:hidden">Auto-Connect</span>
+              </>
+            )}
           </button>
 
           {streamState !== 'disconnected' && (
@@ -2562,8 +2629,73 @@ export const SpectrumAnalyzer: React.FC = () => {
           )}
         </div>
 
-        {/* Right: Categorized Presets Dropdown + LIVE DECODE + DSP & Tools Popover */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        {/* Right: Prominent Audio Volume Capsule + Categorized Presets + LIVE DECODE + DSP & Tools */}
+        <div className="flex items-center gap-1 2xl:gap-1.5 shrink-0">
+          {/* AudioContext unlock button (only when browser suspends audio while connected & unmuted) */}
+          {streamState === 'connected' && audioStats.isSuspended && !muted && (
+            <button
+              type="button"
+              onClick={() => audioRef.current?.resume()}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-gold bg-gold text-[var(--gold-fg)] text-[9.5px] font-mono-num font-semibold animate-pulse shrink-0"
+              title="Click to resume Web Audio playback"
+            >
+              <Volume2 className="w-3 h-3" />
+              Audio
+            </button>
+          )}
+
+          {/* Prominent Bordered Volume Control Capsule (Speaker/Mute + 80px Gold Slider + Live VOL % / MUTE) */}
+          <div
+            data-testid="volume-control-pill"
+            className={`inline-flex items-center gap-1 2xl:gap-1.5 px-1.5 py-0.5 rounded border shrink-0 ${
+              muted
+                ? 'border-crimson/70 bg-crimson-bg/40'
+                : 'border-rule bg-paper-alt'
+            }`}
+            title={`Demodulated Audio Volume: ${muted ? 'MUTED' : `${Math.round(volume * 100)}%`} (Shortcut: M)`}
+          >
+            <button
+              type="button"
+              data-testid="mute-btn"
+              onClick={() => {
+                audioRef.current?.ensureStarted();
+                setMuted((m) => !m);
+              }}
+              className={`p-0.5 rounded border transition-colors ${
+                muted
+                  ? 'border-crimson bg-crimson-bg text-crimson'
+                  : 'border-rule bg-desk text-gold hover:border-gold'
+              }`}
+              title={muted ? 'Unmute Audio (Shortcut: M)' : 'Mute Audio (Shortcut: M)'}
+            >
+              {muted ? <VolumeX className="w-3 h-3 2xl:w-3.5 2xl:h-3.5" /> : <Volume2 className="w-3 h-3 2xl:w-3.5 2xl:h-3.5" />}
+            </button>
+            <input
+              type="range"
+              data-testid="volume-slider"
+              aria-label="Audio volume"
+              min={0}
+              max={100}
+              value={Math.round(volume * 100)}
+              onChange={(e) => {
+                audioRef.current?.ensureStarted();
+                const next = Number(e.target.value) / 100;
+                setVolume(next);
+                if (muted && next > 0) setMuted(false);
+              }}
+              className={`ri-slider w-20 ${muted ? 'opacity-50' : ''}`}
+              title={`Audio Volume ${Math.round(volume * 100)}%`}
+            />
+            <span
+              data-testid="volume-pct"
+              className={`text-[9.5px] 2xl:text-[10px] font-mono-num font-semibold min-w-[42px] text-right ${
+                muted ? 'text-crimson' : 'text-gold'
+              }`}
+            >
+              {muted ? 'MUTE' : `VOL ${Math.round(volume * 100)}%`}
+            </span>
+          </div>
+
           <button
             ref={presetsBtnRef}
             type="button"
@@ -2573,16 +2705,16 @@ export const SpectrumAnalyzer: React.FC = () => {
               setBookmarkOpen(false);
               setPresetsOpen((v) => !v);
             }}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono-num font-semibold transition ${
+            className={`inline-flex items-center gap-0.5 2xl:gap-1 px-1.5 2xl:px-2 py-0.5 rounded border text-[9.5px] 2xl:text-[10px] font-mono-num font-semibold transition ${
               presetsOpen
                 ? 'border-gold bg-gold text-[var(--gold-fg)]'
                 : 'border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold'
             }`}
             title="Categorized RF Presets (Military, News & Time, Space & Wideband, Digital & Weather — auto-switches SDR band!)"
           >
-            <ListFilter className="w-3 h-3" />
+            <ListFilter className="w-3 h-3 shrink-0" />
             Presets
-            <ChevronDown className="w-3 h-3" />
+            <ChevronDown className="w-3 h-3 shrink-0" />
           </button>
 
           {/* 1-Click Live Decode Quick Strip Toggle */}
@@ -2593,14 +2725,14 @@ export const SpectrumAnalyzer: React.FC = () => {
               audioRef.current?.ensureStarted();
               setQuickDecodeOpen((v) => !v);
             }}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono-num font-semibold transition ${
+            className={`inline-flex items-center gap-1 px-1.5 2xl:px-2 py-0.5 rounded border text-[9.5px] 2xl:text-[10px] font-mono-num font-semibold transition ${
               quickDecodeOpen
                 ? 'border-gold bg-gold text-[var(--gold-fg)]'
                 : 'border-gold/70 bg-desk text-gold hover:bg-gold hover:text-[var(--gold-fg)]'
             }`}
             title="Toggle Live CW / Voice / ALE / WEFAX / SSTV Decoder & Live Translation Strip (Shortcut: L)"
           >
-            <Terminal className="w-3 h-3" />
+            <Terminal className="w-3 h-3 shrink-0" />
             {quickDecodeOpen
               ? `DECODE: ${quickDecodeMode === 'voice_stt' ? 'VOICE' : quickDecodeMode.toUpperCase()}`
               : 'LIVE DECODE'}
@@ -2616,7 +2748,7 @@ export const SpectrumAnalyzer: React.FC = () => {
               setBookmarkOpen(false);
               setDspToolsOpen((v) => !v);
             }}
-            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-mono-num font-semibold transition ${
+            className={`inline-flex items-center gap-0.5 2xl:gap-1 px-1.5 2xl:px-2 py-0.5 rounded border text-[9.5px] 2xl:text-[10px] font-mono-num font-semibold transition ${
               dspToolsOpen
                 ? 'border-gold bg-gold text-[var(--gold-fg)]'
                 : audioStats.isRecording
@@ -2626,14 +2758,14 @@ export const SpectrumAnalyzer: React.FC = () => {
             title="Colormap, Min/Max dB, Peak Hold, AGC, Squelch, Auto-Hop, Record WAV, Snapshot PNG, Log Intercept & Synth Test"
           >
             {audioStats.isRecording ? (
-              <span className="w-2 h-2 rounded-full bg-crimson animate-pulse" />
+              <span className="w-2 h-2 rounded-full bg-crimson animate-pulse shrink-0" />
             ) : (
-              <SlidersHorizontal className="w-3 h-3" />
+              <SlidersHorizontal className="w-3 h-3 shrink-0" />
             )}
             {audioStats.isRecording
               ? `REC ${formatTimer(audioStats.recordedSeconds)}`
               : 'DSP & Tools'}
-            <ChevronDown className="w-3 h-3" />
+            <ChevronDown className="w-3 h-3 shrink-0" />
           </button>
         </div>
       </div>
@@ -2870,53 +3002,6 @@ export const SpectrumAnalyzer: React.FC = () => {
             >
               Auto-Lvl
             </button>
-          </div>
-
-          {/* AudioContext unlock button (only when suspended & unmuted) */}
-          {streamState === 'connected' && audioStats.isSuspended && !muted && (
-            <button
-              type="button"
-              onClick={() => audioRef.current?.resume()}
-              className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded border border-gold bg-gold text-[var(--gold-fg)] text-[9px] font-mono-num font-semibold animate-pulse"
-              title="Click to resume Web Audio playback"
-            >
-              <Volume2 className="w-3 h-3" />
-              Audio
-            </button>
-          )}
-
-          {/* Mute + Volume */}
-          <div className="inline-flex items-center gap-0.5 2xl:gap-1">
-            <button
-              type="button"
-              data-testid="mute-btn"
-              onClick={() => {
-                audioRef.current?.ensureStarted();
-                setMuted((m) => !m);
-              }}
-              className={`p-0.5 rounded border ${
-                muted
-                  ? 'border-crimson bg-crimson-bg text-crimson'
-                  : 'border-rule bg-desk text-ink-2 hover:border-gold hover:text-gold'
-              }`}
-              title={muted ? 'Unmute Audio (Shortcut: M)' : 'Mute Audio (Shortcut: M)'}
-            >
-              {muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
-            </button>
-            <input
-              type="range"
-              data-testid="volume-slider"
-              min={0}
-              max={100}
-              value={Math.round(volume * 100)}
-              onChange={(e) => {
-                audioRef.current?.ensureStarted();
-                setVolume(Number(e.target.value) / 100);
-                if (muted && Number(e.target.value) > 0) setMuted(false);
-              }}
-              className="ri-slider w-9 2xl:w-12"
-              title={`Audio Volume ${Math.round(volume * 100)}%`}
-            />
           </div>
         </div>
       </div>
@@ -3344,13 +3429,30 @@ export const SpectrumAnalyzer: React.FC = () => {
                 ))}
               </div>
 
-              {/* Live EiBi Station / Voice Language+Confidence / CW Tone+WPM / Classification HUD Pill */}
+              {/* Live EiBi Station / Voice Language+Confidence / Adaptive RTTY Auto-Lock / CW Tone+WPM HUD Pill */}
               {(quickHud.toneHz !== undefined ||
                 quickHud.wpm !== undefined ||
                 quickHud.family !== undefined ||
                 quickHud.detectedLang !== undefined ||
-                quickHud.eibiStation !== undefined) && (
+                quickHud.eibiStation !== undefined ||
+                quickHud.autoTuneNote !== undefined ||
+                quickHud.likelyEncrypted) && (
                 <div className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded border border-gold/50 bg-desk text-[9px] text-gold">
+                  {(quickHud.likelyEncrypted || quickHud.autoTuneNote) && (
+                    <span
+                      data-testid="quick-hud-autotune"
+                      className={`px-1 rounded border font-bold uppercase max-w-[200px] truncate ${
+                        quickHud.likelyEncrypted
+                          ? 'bg-paper-alt border-gold text-gold'
+                          : 'bg-forest-bg border-forest/60 text-forest'
+                      }`}
+                      title={quickHud.autoTuneNote ?? 'Adaptive decoder lock'}
+                    >
+                      {quickHud.likelyEncrypted
+                        ? `SYNC/ENCRYPTED${quickHud.rttySummary ? ` · ${quickHud.rttySummary}` : ''}`
+                        : `AUTO ${quickHud.rttySummary ?? quickHud.autoTuneNote}`}
+                    </span>
+                  )}
                   {(quickHud.eibiStation || quickHud.detectedLang) && (
                     <span
                       className="px-1 rounded bg-forest-bg border border-forest/60 text-forest font-bold uppercase max-w-[180px] truncate"

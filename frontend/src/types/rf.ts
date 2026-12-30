@@ -415,6 +415,74 @@ export interface TranslationResponse {
   provider?: string;
 }
 
+export interface AircraftAtcFreq {
+  freq_hz: number;
+  freq_mhz: number;
+  type: string;
+  description?: string;
+  mode?: string;
+}
+
+export interface AircraftAtcAirport {
+  ident: string;
+  name: string;
+  distance_km: number;
+  municipality?: string | null;
+  country?: string | null;
+  frequencies: AircraftAtcFreq[];
+  liveatc_url?: string | null;
+}
+
+export interface AircraftAtcArtcc {
+  code: string;
+  name: string;
+  freq_mhz?: number | null;
+  freq_hz?: number | null;
+}
+
+export interface AircraftAtcVhfSdr {
+  receiver: SdrReceiver;
+  distance_km: number;
+  freq_hz: number;
+  mode: string;
+  passband?: Passband;
+}
+
+export interface AircraftAtcHfChannel {
+  freq_hz: number;
+  freq_khz: number;
+  mode: string;
+  passband?: Passband;
+  label: string;
+  kind?: string;
+  note?: string;
+}
+
+export interface AircraftAtcBestAction {
+  kind: 'vhf_sdr' | 'hf_atc' | string;
+  freq_hz: number;
+  mode: string;
+  passband?: Passband;
+  label: string;
+  receiver?: SdrReceiver | null;
+}
+
+export interface AircraftAtcResponse {
+  phase: 'terminal_tower' | 'terminal_approach' | 'enroute_artcc' | 'oceanic_hf' | string;
+  phase_label: string;
+  los_km: number;
+  is_daylight: boolean;
+  facility: string;
+  primary_vhf: AircraftAtcFreq | null;
+  nearest_airport: AircraftAtcAirport | null;
+  artcc: AircraftAtcArtcc | null;
+  vhf_sdr_in_range: boolean;
+  vhf_sdrs: AircraftAtcVhfSdr[];
+  vhf_coverage_note: string;
+  hf_channels: AircraftAtcHfChannel[];
+  best_live_action?: AircraftAtcBestAction | null;
+}
+
 export interface StreamReceiverInfo {
   center_freq_hz?: number;
   bandwidth_hz?: number;

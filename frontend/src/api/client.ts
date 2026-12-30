@@ -1,4 +1,5 @@
 import type {
+  AircraftAtcResponse,
   Bookmark,
   BookmarkCreate,
   CustomReceiverCreate,
@@ -496,6 +497,88 @@ export const api = {
       `/osint/aircraft${toQuery(params ?? {})}`,
     );
     return extractFeatureCollection(raw);
+  },
+
+  async getAircraftAtc(params: {
+    lat: number;
+    lon: number;
+    altitude_ft?: number | null;
+    is_military?: boolean;
+    callsign?: string | null;
+  }): Promise<AircraftAtcResponse> {
+    const raw = await requestJson<Record<string, unknown>>(
+      `/osint/aircraft/atc${toQuery({
+        lat: Number(params.lat.toFixed(5)),
+        lon: Number(params.lon.toFixed(5)),
+        altitude_ft:
+          params.altitude_ft !== undefined &&
+          params.altitude_ft !== null &&
+          Number.isFinite(params.altitude_ft)
+            ? Math.round(params.altitude_ft)
+            : undefined,
+        is_military: params.is_military ? true : false,
+        callsign: params.callsign?.trim() || undefined,
+      })}`,
+    );
+
+    const vhfSdrsRaw = Array.isArray(raw.vhf_sdrs)
+      ? (raw.vhf_sdrs as Record<string, unknown>[])
+      : [];
+    const vhfSdrs = vhfSdrsRaw
+      .filter((item) => item && typeof item === 'object' && item.receiver)
+      .map((item) => ({
+        receiver: normalizeReceiver(item.receiver as Record<string, unknown>),
+        distance_km: Number(item.distance_km ?? 0),
+        freq_hz: Number(item.freq_hz ?? 0),
+        mode: String(item.mode ?? 'am'),
+        passband:
+          item.passband && typeof item.passband === 'object'
+            ? {
+                low: Number((item.passband as Record<string, unknown>).low ?? -4000),
+                high: Number((item.passband as Record<string, unknown>).high ?? 4000),
+              }
+            : { low: -4000, high: 4000 },
+      }));
+
+    const bestRaw = raw.best_live_action as Record<string, unknown> | null | undefined;
+    const bestLiveAction = bestRaw
+      ? {
+          kind: String(bestRaw.kind ?? 'hf_atc'),
+          freq_hz: Number(bestRaw.freq_hz ?? 0),
+          mode: String(bestRaw.mode ?? 'usb'),
+          passband:
+            bestRaw.passband && typeof bestRaw.passband === 'object'
+              ? {
+                  low: Number((bestRaw.passband as Record<string, unknown>).low ?? 150),
+                  high: Number((bestRaw.passband as Record<string, unknown>).high ?? 2850),
+                }
+              : undefined,
+          label: String(bestRaw.label ?? ''),
+          receiver:
+            bestRaw.receiver && typeof bestRaw.receiver === 'object'
+              ? normalizeReceiver(bestRaw.receiver as Record<string, unknown>)
+              : null,
+        }
+      : null;
+
+    return {
+      phase: String(raw.phase ?? 'enroute_artcc'),
+      phase_label: String(raw.phase_label ?? raw.phase ?? 'En-Route'),
+      los_km: Number(raw.los_km ?? 200),
+      is_daylight: Boolean(raw.is_daylight ?? true),
+      facility: String(raw.facility ?? 'Regional ATC'),
+      primary_vhf: (raw.primary_vhf as AircraftAtcResponse['primary_vhf']) ?? null,
+      nearest_airport:
+        (raw.nearest_airport as AircraftAtcResponse['nearest_airport']) ?? null,
+      artcc: (raw.artcc as AircraftAtcResponse['artcc']) ?? null,
+      vhf_sdr_in_range: Boolean(raw.vhf_sdr_in_range && vhfSdrs.length > 0),
+      vhf_sdrs: vhfSdrs,
+      vhf_coverage_note: String(raw.vhf_coverage_note ?? ''),
+      hf_channels: Array.isArray(raw.hf_channels)
+        ? (raw.hf_channels as AircraftAtcResponse['hf_channels'])
+        : [],
+      best_live_action: bestLiveAction,
+    };
   },
 
   async getOsintVessels(params?: {

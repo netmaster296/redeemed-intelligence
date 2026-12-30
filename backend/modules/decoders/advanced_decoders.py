@@ -1675,18 +1675,24 @@ def decode_time_signal(
 ) -> dict[str, Any]:
     """Unified atomic time-signal decoder supporting CHU (300bd FSK), DCF77 (AM BCD), and WWV (100Hz BCD)."""
     std = (standard or "auto").strip().lower()
+
+    def _with_rec(res: dict[str, Any]) -> dict[str, Any]:
+        if res.get("detected") and res.get("standard"):
+            res = {**res, "recommended_params": {"standard": str(res["standard"]).lower()}}
+        return res
+
     if std == "chu":
-        return decode_chu(pcm_int16, sample_rate)
+        return _with_rec(decode_chu(pcm_int16, sample_rate))
     if std == "dcf77":
-        return decode_dcf77(pcm_int16, sample_rate)
+        return _with_rec(decode_dcf77(pcm_int16, sample_rate))
     if std in ("wwv", "wwvh"):
-        return decode_wwv(pcm_int16, sample_rate)
+        return _with_rec(decode_wwv(pcm_int16, sample_rate))
 
     # Auto-detect order: CHU (fast FSK) -> WWV (100 Hz subcarrier) -> DCF77 (1 Hz AM pulse)
     for fn in (decode_chu, decode_wwv, decode_dcf77):
         res = fn(pcm_int16, sample_rate)
         if res.get("detected"):
-            return res
+            return _with_rec(res)
     return {
         "detected": False,
         "standard": "auto",
@@ -1931,7 +1937,11 @@ def _detect_wspr(x: np.ndarray, sample_rate: int) -> dict[str, Any]:
         mag = np.abs(np.fft.rfft(seg))
         spec[si] = mag[f_lo_bin:f_hi_bin] ** 2
 
-    noise_floor = np.median(spec, axis=1, keepdims=True) + 1e-20
+    # Floor noise reference at -60 dBc so noiseless 16-bit synthetic captures don't inflate MAD from quantization sidelobes
+    noise_floor = np.maximum(
+        np.median(spec, axis=1, keepdims=True),
+        1e-6 * np.max(spec, axis=1, keepdims=True),
+    ) + 1e-20
     spec_n = np.log1p(spec / noise_floor)
     sync_vec = np.array(WSPR_SYNC_VECTOR[:n_syms], dtype=np.int8)
 
@@ -2005,15 +2015,21 @@ def decode_wspr_ft8(
         }
     x = x - float(np.mean(x))
     sm = (submode or "auto").strip().lower()
+
+    def _with_rec(res: dict[str, Any]) -> dict[str, Any]:
+        if res.get("detected") and res.get("mode"):
+            res = {**res, "recommended_params": {"submode": str(res["mode"]).lower()}}
+        return res
+
     if sm == "wspr":
-        return _detect_wspr(x, sample_rate)
+        return _with_rec(_detect_wspr(x, sample_rate))
     if sm in ("ft8", "js8", "js8call"):
-        return _detect_ft8_js8(x, sample_rate, submode=sm)
+        return _with_rec(_detect_ft8_js8(x, sample_rate, submode=sm))
 
     ft8_res = _detect_ft8_js8(x, sample_rate, submode="auto")
     if ft8_res.get("detected"):
-        return ft8_res
+        return _with_rec(ft8_res)
     wspr_res = _detect_wspr(x, sample_rate)
     if wspr_res.get("detected"):
-        return wspr_res
+        return _with_rec(wspr_res)
     return ft8_res if ft8_res.get("z_score", 0.0) >= wspr_res.get("z_score", 0.0) else wspr_res

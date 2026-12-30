@@ -403,11 +403,21 @@ export const DecoderTranslatorPanel: React.FC = () => {
 
   // Decoder Controls (default to AUTO so 1-click Start Live Decode handles voice, CW, RTTY automatically)
   const [mode, setMode] = useState<DecoderModeId>('auto');
+  const [rttyAutoTune, setRttyAutoTune] = useState<boolean>(true);
   const [rttyBaud, setRttyBaud] = useState<number>(45.45);
   const [rttyShift, setRttyShift] = useState<number>(170);
   const [rttyInvert, setRttyInvert] = useState<boolean>(false);
   const [timeStandard, setTimeStandard] = useState<TimeStandard>('auto');
   const [weakSubmode, setWeakSubmode] = useState<WeakSignalSubmode>('auto');
+  const [detectedTimeStandard, setDetectedTimeStandard] = useState<string | null>(null);
+  const [detectedWeakSubmode, setDetectedWeakSubmode] = useState<string | null>(null);
+  const [autoLockBanner, setAutoLockBanner] = useState<{
+    note: string;
+    encrypted: boolean;
+    summary?: string;
+  } | null>(null);
+  // Incremented ONLY by explicit user fine-tune control actions (prevents auto-sync WS config/reset loops!)
+  const [userParamRev, setUserParamRev] = useState<number>(0);
 
   // Live stream vs 4s window capture state
   const [liveActive, setLiveActive] = useState<boolean>(false);
@@ -469,6 +479,8 @@ export const DecoderTranslatorPanel: React.FC = () => {
   tunedFreqRef.current = tunedFreqHz;
   const modeRef = useRef<DecoderModeId>(mode);
   modeRef.current = mode;
+  const rttyAutoTuneRef = useRef<boolean>(rttyAutoTune);
+  rttyAutoTuneRef.current = rttyAutoTune;
 
   const activeModeDef = useMemo(
     () => DECODER_MODES.find((m) => m.id === mode) ?? DECODER_MODES[0],
@@ -477,7 +489,12 @@ export const DecoderTranslatorPanel: React.FC = () => {
 
   const decoderParams = useMemo(() => {
     if (mode === 'rtty') {
-      return { baud: rttyBaud, shift_hz: rttyShift, inverted: rttyInvert };
+      return {
+        baud: rttyBaud,
+        shift_hz: rttyShift,
+        inverted: rttyInvert,
+        auto_tune: rttyAutoTune,
+      };
     }
     if (mode === 'time_signal') {
       return { standard: timeStandard };
@@ -485,14 +502,135 @@ export const DecoderTranslatorPanel: React.FC = () => {
     if (mode === 'wspr_ft8') {
       return { submode: weakSubmode };
     }
-    if (mode === 'voice_stt' || mode === 'auto') {
+    if (mode === 'auto') {
+      return { language: sourceLang, auto_tune: rttyAutoTune };
+    }
+    if (mode === 'voice_stt') {
       return { language: sourceLang };
     }
     return {};
-  }, [mode, rttyBaud, rttyShift, rttyInvert, timeStandard, weakSubmode, sourceLang]);
+  }, [mode, rttyBaud, rttyShift, rttyInvert, rttyAutoTune, timeStandard, weakSubmode, sourceLang]);
+
+  // Silently sync adaptive backend discoveries (RTTY baud/shift/polarity, time standard, weak submode, encrypted lock)
+  // without incrementing userParamRev -> zero WS config/reset feedback loop!
+  const applyAdaptiveMetadata = useCallback(
+    (meta?: Record<string, unknown> | null) => {
+      if (!meta || typeof meta !== 'object') return;
+      const rec =
+        meta.recommended_params && typeof meta.recommended_params === 'object'
+          ? (meta.recommended_params as Record<string, unknown>)
+          : null;
+
+      const rawBaud =
+        typeof rec?.baud === 'number'
+          ? rec.baud
+          : typeof meta.baud === 'number'
+            ? meta.baud
+            : null;
+      const rawShift =
+        typeof rec?.shift_hz === 'number'
+          ? rec.shift_hz
+          : typeof meta.shift_hz === 'number'
+            ? meta.shift_hz
+            : null;
+      const rawInv =
+        typeof rec?.inverted === 'boolean'
+          ? rec.inverted
+          : typeof meta.inverted === 'boolean'
+            ? meta.inverted
+            : null;
+
+      const snapBaud = (b: number): number | null => {
+        const opts = [45.45, 50, 75];
+        let best = opts[0];
+        let bestDiff = Math.abs(b - best);
+        for (const o of opts) {
+          const d = Math.abs(b - o);
+          if (d < bestDiff) {
+            best = o;
+            bestDiff = d;
+          }
+        }
+        return bestDiff <= 4 ? best : null;
+      };
+
+      const snapShift = (sh: number): number | null => {
+        const opts = [170, 425, 450, 850];
+        let best = opts[0];
+        let bestDiff = Math.abs(sh - best);
+        for (const o of opts) {
+          const d = Math.abs(sh - o);
+          if (d < bestDiff) {
+            best = o;
+            bestDiff = d;
+          }
+        }
+        return bestDiff <= 60 ? best : null;
+      };
+
+      if (rttyAutoTuneRef.current && (meta.auto_tuned === true || rec !== null)) {
+        if (rawBaud !== null) {
+          const b = snapBaud(rawBaud);
+          if (b !== null) setRttyBaud(b);
+        }
+        if (rawShift !== null) {
+          const sh = snapShift(rawShift);
+          if (sh !== null) setRttyShift(sh);
+        }
+        if (rawInv !== null) {
+          setRttyInvert(rawInv);
+        }
+      }
+
+      const detStd =
+        typeof rec?.standard === 'string' && rec.standard.trim()
+          ? rec.standard.trim().toLowerCase()
+          : typeof meta.standard === 'string' && meta.standard.trim()
+            ? meta.standard.trim().toLowerCase()
+            : null;
+      if (detStd && detStd !== 'auto') {
+        setDetectedTimeStandard(detStd.toUpperCase());
+      }
+
+      const detSub =
+        typeof rec?.submode === 'string' && rec.submode.trim()
+          ? rec.submode.trim().toLowerCase()
+          : typeof meta.submode === 'string' && meta.submode.trim()
+            ? meta.submode.trim().toLowerCase()
+            : null;
+      if (detSub && detSub !== 'auto') {
+        setDetectedWeakSubmode(detSub.toUpperCase());
+      }
+
+      const isEncrypted = Boolean(meta.likely_encrypted_or_sync);
+      const autoNote =
+        typeof meta.auto_tune_note === 'string' && meta.auto_tune_note.trim()
+          ? meta.auto_tune_note.trim()
+          : null;
+
+      if (autoNote || isEncrypted || meta.auto_tuned === true) {
+        const parts: string[] = [];
+        if (rawBaud !== null) parts.push(`${rawBaud} bd`);
+        if (rawShift !== null) parts.push(`${Math.round(rawShift)} Hz`);
+        if (rawInv !== null && !isEncrypted) parts.push(rawInv ? 'INV' : 'NORM');
+        const summary = parts.length > 0 ? parts.join(' · ') : undefined;
+        setAutoLockBanner({
+          note:
+            autoNote ??
+            (isEncrypted
+              ? 'Synchronous or encrypted military FSK traffic'
+              : 'Auto-locked optimal decoder parameters'),
+          encrypted: isEncrypted,
+          summary,
+        });
+      }
+    },
+    [],
+  );
 
   // Keep default test text synced with backend default_test_text when switching modes
   useEffect(() => {
+    setAutoLockBanner(null);
     if (activeModeDef.testable) {
       const fromApi = backendDefaultTests[activeModeDef.id];
       setTestText(fromApi ?? activeModeDef.defaultTestText);
@@ -787,6 +925,9 @@ export const DecoderTranslatorPanel: React.FC = () => {
         const clsReason =
           typeof classification?.reason === 'string' ? classification.reason.trim() : '';
         const metaObj = (msg.metadata as Record<string, unknown> | undefined) ?? null;
+        if (metaObj) {
+          applyAdaptiveMetadata(metaObj);
+        }
         const metaNote =
           typeof metaObj?.note === 'string' && metaObj.note.trim()
             ? metaObj.note.trim()
@@ -926,15 +1067,22 @@ export const DecoderTranslatorPanel: React.FC = () => {
         wsRef.current = null;
       }
     };
-  }, [liveActive, liveReconnectSeq, appendDecodeLog, updateDecodedImageFromPayload]);
+  }, [
+    liveActive,
+    liveReconnectSeq,
+    appendDecodeLog,
+    updateDecodedImageFromPayload,
+    applyAdaptiveMetadata,
+  ]);
 
-  // Update live WS config + reset dynamically if user switches mode/language while live
+  // Update live WS config + reset dynamically ONLY on user-initiated mode/param/lang changes
+  // (programmatic adaptive sync updates UI state without incrementing userParamRev -> zero loop!)
   useEffect(() => {
     if (liveActive && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       lastWindowTextRef.current = '';
-      sendLiveConfig(wsRef.current, true);
+      sendLiveConfigRef.current(wsRef.current, true);
     }
-  }, [liveActive, sendLiveConfig]);
+  }, [liveActive, mode, userParamRev, autoTranslate, targetLang, sourceLang, provider]);
 
   // Sync freq_hz + reset when retuning >= 2 kHz while live decoding
   useEffect(() => {
@@ -942,8 +1090,11 @@ export const DecoderTranslatorPanel: React.FC = () => {
     if (!liveActive || !ws || ws.readyState !== WebSocket.OPEN) return;
     if (Math.abs(tunedFreqHz - liveLastConfigFreqRef.current) < 2000) return;
     lastWindowTextRef.current = '';
-    sendLiveConfig(ws, true);
-  }, [liveActive, tunedFreqHz, sendLiveConfig]);
+    setAutoLockBanner(null);
+    setDetectedTimeStandard(null);
+    setDetectedWeakSubmode(null);
+    sendLiveConfigRef.current(ws, true);
+  }, [liveActive, tunedFreqHz]);
 
   // Capture latest 4s (or 8s for image/time modes) window -> POST /api/decoders/decode
   const handleCaptureDecode = async () => {
@@ -976,6 +1127,9 @@ export const DecoderTranslatorPanel: React.FC = () => {
       const classification =
         (res.classification as Record<string, unknown> | undefined) ?? null;
       const meta = (res.metadata as Record<string, unknown> | undefined) ?? null;
+      if (meta) {
+        applyAdaptiveMetadata(meta);
+      }
       const decoded = String(res.decoded_text ?? res.text ?? '').trim();
       const translated =
         res.translated_text !== undefined && res.translated_text !== null
@@ -1056,6 +1210,9 @@ export const DecoderTranslatorPanel: React.FC = () => {
       const imageWidth = typeof res.image_width === 'number' ? res.image_width : null;
       const imageHeight = typeof res.image_height === 'number' ? res.image_height : null;
       const meta = (res.metadata as Record<string, unknown> | undefined) ?? undefined;
+      if (meta) {
+        applyAdaptiveMetadata(meta);
+      }
       const normEnc = encoded.replace(/\s+/g, ' ').trim().toUpperCase();
       const normDec = decoded.replace(/\s+/g, ' ').trim().toUpperCase();
       const exactMatch =
@@ -1269,12 +1426,33 @@ export const DecoderTranslatorPanel: React.FC = () => {
 
         {/* Mode-Specific Parameter Strips */}
         {mode === 'rtty' && (
-          <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-rule/70 text-[10px] font-mono-num">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-rule/70 text-[10px] font-mono-num">
+            <button
+              type="button"
+              data-testid="rtty-autotune-toggle"
+              onClick={() => {
+                setRttyAutoTune((v) => !v);
+                setUserParamRev((r) => r + 1);
+              }}
+              className={`px-1.5 py-0.5 rounded border font-semibold transition-colors ${
+                rttyAutoTune
+                  ? 'border-forest bg-forest-bg text-forest'
+                  : 'border-rule bg-paper text-muted hover:text-ink'
+              }`}
+              title="Automatically detect optimal RTTY shift (170/425/450/850 Hz), baud rate (45.45/50/75), and polarity live"
+            >
+              Auto-Tune {rttyAutoTune ? 'ON' : 'OFF'}
+            </button>
             <label className="flex items-center gap-1 text-muted">
               Baud
               <select
+                data-testid="rtty-baud-select"
                 value={rttyBaud}
-                onChange={(e) => setRttyBaud(Number(e.target.value))}
+                onChange={(e) => {
+                  setRttyBaud(Number(e.target.value));
+                  setRttyAutoTune(false);
+                  setUserParamRev((r) => r + 1);
+                }}
                 className="bg-paper border border-rule rounded px-1 py-0.5 text-ink outline-none focus:border-gold"
               >
                 <option value={45.45}>45.45</option>
@@ -1285,21 +1463,32 @@ export const DecoderTranslatorPanel: React.FC = () => {
             <label className="flex items-center gap-1 text-muted">
               Shift
               <select
+                data-testid="rtty-shift-select"
                 value={rttyShift}
-                onChange={(e) => setRttyShift(Number(e.target.value))}
+                onChange={(e) => {
+                  setRttyShift(Number(e.target.value));
+                  setRttyAutoTune(false);
+                  setUserParamRev((r) => r + 1);
+                }}
                 className="bg-paper border border-rule rounded px-1 py-0.5 text-ink outline-none focus:border-gold"
               >
                 <option value={170}>170 Hz</option>
                 <option value={425}>425 Hz</option>
+                <option value={450}>450 Hz</option>
                 <option value={850}>850 Hz</option>
               </select>
             </label>
             <button
               type="button"
-              onClick={() => setRttyInvert((v) => !v)}
+              data-testid="rtty-invert-btn"
+              onClick={() => {
+                setRttyInvert((v) => !v);
+                setRttyAutoTune(false);
+                setUserParamRev((r) => r + 1);
+              }}
               className={`px-1.5 py-0.5 rounded border ${
                 rttyInvert
-                  ? 'border-gold bg-paper-alt text-gold'
+                  ? 'border-gold bg-paper-alt text-gold font-semibold'
                   : 'border-rule bg-paper text-muted hover:text-ink'
               }`}
             >
@@ -1310,13 +1499,23 @@ export const DecoderTranslatorPanel: React.FC = () => {
 
         {mode === 'time_signal' && (
           <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-rule/70 text-[10px] font-mono-num">
-            <span className="text-muted">Standard</span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-muted">Standard</span>
+              {detectedTimeStandard && timeStandard === 'auto' && (
+                <span className="px-1 py-px rounded bg-forest-bg border border-forest/60 text-forest text-[9px] font-bold">
+                  AUTO: {detectedTimeStandard}
+                </span>
+              )}
+            </div>
             <div className="inline-flex rounded border border-rule overflow-hidden bg-paper">
               {(['auto', 'chu', 'dcf77', 'wwv'] as const).map((std) => (
                 <button
                   key={std}
                   type="button"
-                  onClick={() => setTimeStandard(std)}
+                  onClick={() => {
+                    setTimeStandard(std);
+                    setUserParamRev((r) => r + 1);
+                  }}
                   className={`px-1.5 py-0.5 uppercase ${
                     timeStandard === std
                       ? 'bg-gold text-[var(--gold-fg)] font-semibold'
@@ -1332,13 +1531,23 @@ export const DecoderTranslatorPanel: React.FC = () => {
 
         {mode === 'wspr_ft8' && (
           <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-rule/70 text-[10px] font-mono-num">
-            <span className="text-muted">Submode</span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-muted">Submode</span>
+              {detectedWeakSubmode && weakSubmode === 'auto' && (
+                <span className="px-1 py-px rounded bg-forest-bg border border-forest/60 text-forest text-[9px] font-bold">
+                  AUTO: {detectedWeakSubmode}
+                </span>
+              )}
+            </div>
             <div className="inline-flex rounded border border-rule overflow-hidden bg-paper">
               {(['auto', 'ft8', 'js8', 'wspr'] as const).map((sm) => (
                 <button
                   key={sm}
                   type="button"
-                  onClick={() => setWeakSubmode(sm)}
+                  onClick={() => {
+                    setWeakSubmode(sm);
+                    setUserParamRev((r) => r + 1);
+                  }}
                   className={`px-1.5 py-0.5 uppercase ${
                     weakSubmode === sm
                       ? 'bg-gold text-[var(--gold-fg)] font-semibold'
@@ -1514,13 +1723,16 @@ export const DecoderTranslatorPanel: React.FC = () => {
               onClick={() => {
                 setLogs([]);
                 setLiveNote(null);
+                setAutoLockBanner(null);
+                setDetectedTimeStandard(null);
+                setDetectedWeakSubmode(null);
                 setLatestClassification(null);
                 lastWindowTextRef.current = '';
                 if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
                   wsRef.current.send(JSON.stringify({ type: 'reset' }));
                 }
               }}
-              disabled={logs.length === 0 && !liveNote}
+              disabled={logs.length === 0 && !liveNote && !autoLockBanner}
               className="p-1 rounded border border-rule bg-paper text-muted hover:text-crimson disabled:opacity-40"
               title="Clear transcript & reset live decoder session"
             >
@@ -1528,6 +1740,29 @@ export const DecoderTranslatorPanel: React.FC = () => {
             </button>
           </div>
         </div>
+
+        {/* Adaptive Auto-Lock / Synchronous Encrypted Traffic Banner */}
+        {autoLockBanner && (
+          <div
+            data-testid="auto-lock-banner"
+            className={`rounded border px-2 py-1 text-[10px] font-mono-num space-y-0.5 ${
+              autoLockBanner.encrypted
+                ? 'border-gold bg-paper-alt text-gold'
+                : 'border-forest/70 bg-forest-bg text-forest'
+            }`}
+          >
+            <div className="font-bold uppercase tracking-tight">
+              {autoLockBanner.encrypted
+                ? `LOCKED ${autoLockBanner.summary ? `${autoLockBanner.summary} · ` : ''}SYNC / ENCRYPTED TRAFFIC`
+                : `AUTO-LOCKED${autoLockBanner.summary ? `: ${autoLockBanner.summary}` : ''}`}
+            </div>
+            {autoLockBanner.note && (
+              <div className="text-[9.5px] opacity-90 leading-snug">
+                {autoLockBanner.note}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Live Signal Classification Banner */}
         {latestClassification && (

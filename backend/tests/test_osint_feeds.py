@@ -299,6 +299,96 @@ def test_osint_summary_all_five_domains_live(client: TestClient) -> None:
     assert data["domains_total"] == 5
     assert data["domains_healthy"] == 5
     assert data["total_live_entities"] > 500
+    assert data["endpoints"]["aircraft_atc"] == "/api/osint/aircraft/atc"
     for key in ("aviation", "maritime", "events", "satellites", "cables"):
         assert data["domains"][key]["ok"] is True
         assert data["domains"][key]["count"] > 0
+
+
+def test_dynamic_aircraft_atc_four_real_scenarios(client: TestClient) -> None:
+    """Verify live OurAirports + ARTCC + MWARA + VHF LOS SDR + solar-aware HF ATC across 4 real scenarios."""
+    # 1. Low-altitude plane near Miami (25.80, -80.28, alt=2500) -> KMIA Tower/Approach + LiveATC + Americas VOLMET
+    r_mia = client.get(
+        "/api/osint/aircraft/atc",
+        params={"lat": 25.80, "lon": -80.28, "altitude_ft": 2500, "is_military": "false", "callsign": "AAL250"},
+    )
+    assert r_mia.status_code == 200
+    mia = r_mia.json()
+    assert mia["catalog"]["ok"] is True
+    assert mia["catalog"]["airport_count"] >= 5000, "Expected thousands of real OurAirports VHF airports"
+    assert mia["phase"] == "terminal_tower"
+    assert mia["nearest_airport"] is not None
+    assert mia["nearest_airport"]["ident"] == "KMIA"
+    assert mia["nearest_airport"]["liveatc_url"] == "https://www.liveatc.net/search/?icao=KMIA"
+    assert mia["liveatc_url"] == "https://www.liveatc.net/search/?icao=KMIA"
+    assert mia["primary_vhf"] is not None
+    assert 118.0 <= mia["primary_vhf"]["freq_mhz"] <= 137.0
+    assert mia["primary_vhf"]["mode"] == "am"
+    kmia_kinds = {f["kind"] for f in mia["nearest_airport"]["frequencies"]}
+    assert "TWR" in kmia_kinds and "APP" in kmia_kinds
+    assert mia["vhf_sdr_in_range"] is False
+    assert mia["vhf_sdrs"] == []
+    assert "LOS" in mia["vhf_coverage_note"]
+    assert len(mia["hf_channels"]) >= 2
+    assert any("VOLMET" in ch["label"] for ch in mia["hf_channels"])
+    assert mia["best_live_action"]["kind"] == "hf_atc"
+    assert mia["best_live_action"]["mode"] == "usb"
+
+    # 2. High-altitude jet near Zurich (47.46, 8.55, alt=32000) -> LSZH / LSAS Swiss Control + LIVE VHF SDR in LOS!
+    r_zrh = client.get(
+        "/api/osint/aircraft/atc",
+        params={"lat": 47.46, "lon": 8.55, "altitude_ft": 32000, "is_military": "false", "callsign": "SWR14A"},
+    )
+    assert r_zrh.status_code == 200
+    zrh = r_zrh.json()
+    assert zrh["phase"] == "enroute_artcc"
+    assert zrh["artcc"] is not None and zrh["artcc"]["code"] == "LSAS"
+    assert zrh["nearest_airport"] is not None and zrh["nearest_airport"]["ident"] == "LSZH"
+    assert zrh["liveatc_url"] == "https://www.liveatc.net/search/?icao=LSZH"
+    assert zrh["los_km"] >= 400.0
+    assert zrh["vhf_sdr_in_range"] is True, "Expected live Swiss VHF Airband SDR (Hasenberg/HB9RE/etc.) within LOS of Zurich"
+    assert len(zrh["vhf_sdrs"]) >= 1
+    top_sdr = zrh["vhf_sdrs"][0]
+    assert top_sdr["distance_km"] <= zrh["los_km"]
+    assert top_sdr["mode"] == "am"
+    assert top_sdr["receiver"]["online"] is True
+    assert top_sdr["receiver"]["streamable"] is True
+    assert zrh["best_live_action"]["kind"] == "vhf_sdr"
+    assert zrh["best_live_action"]["mode"] == "am"
+    assert zrh["best_live_action"]["receiver"]["id"] == top_sdr["receiver"]["id"]
+
+    # 3. High-altitude military jet over Midwest US (43.4, -93.4, alt=35000, is_military=True) -> FAA ARTCC + Trenton/HFGCS + honest no-VHF LOS
+    r_mil = client.get(
+        "/api/osint/aircraft/atc",
+        params={"lat": 43.4, "lon": -93.4, "altitude_ft": 35000, "is_military": "true", "callsign": "REACH42"},
+    )
+    assert r_mil.status_code == 200
+    mil = r_mil.json()
+    assert mil["phase"] == "enroute_artcc"
+    assert mil["artcc"] is not None and mil["artcc"]["code"].startswith("Z")
+    assert mil["vhf_sdr_in_range"] is False
+    assert "LOS" in mil["vhf_coverage_note"]
+    hf_labels = " | ".join(ch["label"] for ch in mil["hf_channels"])
+    assert "Trenton Military" in hf_labels
+    assert "HFGCS" in hf_labels
+    expected_trenton_khz = 11232.0 if mil["is_daylight"] else 6754.0
+    assert any(abs(ch["freq_khz"] - expected_trenton_khz) < 0.5 for ch in mil["hf_channels"])
+    assert mil["best_live_action"]["kind"] == "hf_atc"
+    assert mil["best_live_action"]["mode"] == "usb"
+    assert mil["best_live_action"]["passband"] == {"low": 150, "high": 2850}
+
+    # 4. Mid-Atlantic oceanic plane (45.0, -35.0, alt=37000) -> oceanic_hf / NAT MWARA + Gander & Shannon VOLMET
+    r_nat = client.get(
+        "/api/osint/aircraft/atc",
+        params={"lat": 45.0, "lon": -35.0, "altitude_ft": 37000, "is_military": "false", "callsign": "BAW177"},
+    )
+    assert r_nat.status_code == 200
+    nat = r_nat.json()
+    assert nat["phase"] == "oceanic_hf"
+    assert nat["oceanic_region"] is not None and nat["oceanic_region"]["code"] == "NAT"
+    assert nat["vhf_sdr_in_range"] is False
+    nat_labels = " | ".join(ch["label"] for ch in nat["hf_channels"])
+    assert "Gander" in nat_labels and "Shannon" in nat_labels and "NAT" in nat_labels
+    assert nat["best_live_action"]["kind"] == "hf_atc"
+    assert nat["best_live_action"]["mode"] == "usb"
+

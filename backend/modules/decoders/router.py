@@ -209,11 +209,12 @@ BUILTIN_DECODER_MODES: list[dict[str, Any]] = [
         "realtime_supported": True,
         "outputs_image": False,
         "description": (
-            "Dual mark/space matched quadrature discriminator supporting 45.45 / 50 / 75 baud, "
-            "170 / 425 / 850 Hz shift, normal/inverted polarity -> UART start/stop framer -> 5-bit ITA2 LTRS/FIGS."
+            "Adaptive self-tuning dual mark/space matched quadrature discriminator supporting "
+            "45.45 / 50 / 75 baud, 170 / 425 / 450 / 850 Hz shift, normal/inverted polarity -> "
+            "UART start/stop framer -> 5-bit ITA2 LTRS/FIGS (plus synchronous/encrypted military FSK detection)."
         ),
         "typical_bands": "HF Weather (DWD 4583/7646/10100.8 kHz 50/450), Amateur RTTY (14.080 MHz 45.45/170), Military/Press",
-        "default_params": {"baud": 45.45, "shift_hz": 170.0, "mark_hz": None, "inverted": False},
+        "default_params": {"baud": 45.45, "shift_hz": 170.0, "mark_hz": None, "inverted": False, "auto_tune": True},
         "default_test_text": DEFAULT_TEST_TEXTS["rtty"],
         "test_signal_supported": True,
     },
@@ -1090,7 +1091,9 @@ async def ws_live_decoder(websocket: WebSocket) -> None:
         if mode_name == "cw":
             return float(meta.get("snr_db") or 0.0) >= 12.0 and int(meta.get("elements") or 0) >= 4 and len(delta.strip()) >= 2
         if mode_name in ("rtty", "navtex"):
-            return float(meta.get("snr_db") or 0.0) >= 12.0 and len(delta.strip()) >= 3
+            return float(meta.get("snr_db") or 0.0) >= 12.0 and (
+                len(delta.strip()) >= 3 or bool(meta.get("likely_encrypted_or_sync"))
+            )
         if mode_name == "dtmf":
             return int(meta.get("count") or 0) >= 2
         if mode_name == "ctcss":
