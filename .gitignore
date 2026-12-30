@@ -1,0 +1,37 @@
+# Python / Backend
+backend/.venv/
+.venv/
+venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# SQLite databases & live runtime state
+backend/*.db
+backend/*.db-wal
+backend/*.db-shm
+*.sqlite
+*.sqlite3
+backend/live_telemetry.json
+backend/live_telemetry.json.*.tmp
+
+# Environment & local secrets
+.env
+.env.*
+*.local
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,236 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================================
+   Redeemed Intelligence Theme Tokens — Default: GuerrillaCite Dark (data-theme="dark")
+   ============================================================================ */
+:root,
+:root[data-theme='dark'] {
+  --desk: #111317;
+  --paper: #191c22;
+  --paper-alt: #21252e;
+  --header-bg: #0c0e12;
+  --header-fg: #edeae1;
+  --header-accent: #f2be42;
+  --header-tagline: #f6e59c;
+  --rule: #32353d;
+  --rule-hi: #484d59;
+  --ink: #edeae1;
+  --ink-2: #d6d0c4;
+  --slate: #b5afa3;
+  --muted: #8f897e;
+  --gold: #f2be42;
+  --brass: #e0a82e;
+  --gold-fg: #121110;
+  --forest: #5dc98a;
+  --forest-bg: #152b1f;
+  --crimson: #f06e67;
+  --crimson-bg: #2e1717;
+  --accent-alt: #7dd3fc;
+  --satnogs: #a78bfa;
+  --serif: Georgia, 'Palatino Linotype', 'Book Antiqua', 'Times New Roman', serif;
+  --sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --mono: 'JetBrains Mono', Consolas, ui-monospace, 'Courier New', monospace;
+}
+
+:root[data-theme='cyan'] {
+  --desk: #070b11;
+  --paper: #0c131f;
+  --paper-alt: #121c2e;
+  --header-bg: #06090f;
+  --header-fg: #e2e8f0;
+  --header-accent: #22d3ee;
+  --header-tagline: #a5f3fc;
+  --rule: #182436;
+  --rule-hi: #283c59;
+  --ink: #e2e8f0;
+  --ink-2: #cbd5e1;
+  --slate: #94a3b8;
+  --muted: #64748b;
+  --gold: #22d3ee;
+  --brass: #06b6d4;
+  --gold-fg: #041017;
+  --forest: #10b981;
+  --forest-bg: #062b21;
+  --crimson: #ef4444;
+  --crimson-bg: #2b1216;
+  --accent-alt: #f59e0b;
+  --satnogs: #818cf8;
+}
+
+:root[data-theme='light'] {
+  --desk: #f4efe3;
+  --paper: #fffdf7;
+  --paper-alt: #f9f5eb;
+  --header-bg: #121110;
+  --header-fg: #fffdf7;
+  --header-accent: #fec502;
+  --header-tagline: #f6e59c;
+  --rule: #dcd4c3;
+  --rule-hi: #bfb49d;
+  --ink: #121110;
+  --ink-2: #24211e;
+  --slate: #433e38;
+  --muted: #6b645c;
+  --gold: #c78a00;
+  --brass: #a87200;
+  --gold-fg: #fffdf7;
+  --forest: #14532d;
+  --forest-bg: #edf5ef;
+  --crimson: #a6120d;
+  --crimson-bg: #fdf0ee;
+  --accent-alt: #1d4ed8;
+  --satnogs: #6d28d9;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--desk);
+    color: var(--ink);
+    font-family: var(--sans);
+  }
+}
+
+.font-mono-num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature GuerrillaCite Header Select */
+.theme-select {
+  background: var(--paper-alt);
+  color: var(--header-fg);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-family: var(--sans);
+  cursor: pointer;
+  outline: none;
+  transition: border-color 120ms ease;
+}
+
+.theme-select:hover,
+.theme-select:focus {
+  border-color: var(--header-accent);
+}
+
+:root[data-theme='light'] .theme-select {
+  background: #1d1b19;
+  color: #f3ede0;
+  border-color: #494238;
+}
+
+/* Crisp Hairline Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--desk);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--rule);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--rule-hi);
+}
+
+/* MapLibre Themed Overrides */
+.maplibregl-popup-content {
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  border: 1px solid var(--gold) !important;
+  border-radius: 5px !important;
+  padding: 10px 12px !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65) !important;
+  font-family: var(--sans);
+}
+
+.maplibregl-popup-tip {
+  border-top-color: var(--paper) !important;
+  border-bottom-color: var(--paper) !important;
+}
+
+.maplibregl-popup-close-button {
+  color: var(--muted) !important;
+  font-size: 16px !important;
+  padding: 2px 6px !important;
+}
+
+.maplibregl-popup-close-button:hover {
+  color: var(--gold) !important;
+  background: transparent !important;
+}
+
+.maplibregl-ctrl-attrib {
+  background: color-mix(in srgb, var(--desk) 82%, transparent) !important;
+  color: var(--muted) !important;
+  font-size: 10px !important;
+}
+
+.maplibregl-ctrl-attrib a {
+  color: var(--slate) !important;
+}
+
+.maplibregl-ctrl-group {
+  background: var(--paper) !important;
+  border: 1px solid var(--rule) !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45) !important;
+}
+
+.maplibregl-ctrl-group button {
+  background-color: transparent !important;
+  color: var(--ink-2) !important;
+  border-bottom-color: var(--rule) !important;
+}
+
+.maplibregl-ctrl-group button:hover {
+  background-color: var(--paper-alt) !important;
+}
+
+:root[data-theme='dark'] .maplibregl-ctrl-icon,
+:root[data-theme='cyan'] .maplibregl-ctrl-icon {
+  filter: invert(0.86);
+}
+
+/* Custom Range Sliders */
+input[type='range'].ri-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  background: var(--rule);
+  border-radius: 2px;
+  outline: none;
+}
+
+input[type='range'].ri-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  background: var(--gold);
+  border: 1px solid var(--desk);
+  cursor: pointer;
+}
+
+input[type='range'].ri-slider::-moz-range-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  background: var(--gold);
+  border: 1px solid var(--desk);
+  cursor: pointer;
+}

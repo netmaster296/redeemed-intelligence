@@ -1,0 +1,304 @@
+"""Live integration & contract tests for Redeemed Intelligence Multi-Domain OSINT Map Overlay Feeds.
+
+Proves EVERY live overlay feed (Aviation ADS-B, Maritime AIS, Conflict/Thermal/Seismic
+Events, SGP4 Orbital Satellites + Ground Track, and Submarine Fiber-Optic Cables)
+returns real, non-empty, strictly valid GeoJSON FeatureCollections with zero fake data.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+from backend.main import create_app
+
+
+def _assert_valid_lon_lat(lon: Any, lat: Any) -> None:
+    assert isinstance(lon, (int, float)) and math.isfinite(lon), f"Invalid lon: {lon}"
+    assert isinstance(lat, (int, float)) and math.isfinite(lat), f"Invalid lat: {lat}"
+    assert -180.0 <= lon <= 180.0, f"Longitude out of RFC 7946 range: {lon}"
+    assert -90.0 <= lat <= 90.0, f"Latitude out of RFC 7946 range: {lat}"
+
+
+def _assert_valid_geometry(geom: dict[str, Any]) -> None:
+    gtype = geom.get("type")
+    coords = geom.get("coordinates")
+    assert gtype in {"Point", "LineString", "MultiLineString", "Polygon"}, f"Unexpected geom: {gtype}"
+    if gtype == "Point":
+        assert isinstance(coords, list) and len(coords) >= 2
+        _assert_valid_lon_lat(coords[0], coords[1])
+    elif gtype == "LineString":
+        assert isinstance(coords, list) and len(coords) >= 2
+        for idx, pt in enumerate(coords):
+            _assert_valid_lon_lat(pt[0], pt[1])
+            if idx > 0:
+                assert abs(pt[0] - coords[idx - 1][0]) <= 180.0, (
+                    f"Antimeridian wrap artifact in LineString: {coords[idx - 1]} -> {pt}"
+                )
+    elif gtype == "MultiLineString":
+        assert isinstance(coords, list) and len(coords) >= 1
+        for line in coords:
+            assert isinstance(line, list) and len(line) >= 2
+            for pt in line:
+                _assert_valid_lon_lat(pt[0], pt[1])
+    elif gtype == "Polygon":
+        assert isinstance(coords, list) and len(coords) >= 1
+        ring = coords[0]
+        assert len(ring) >= 4
+        assert ring[0] == ring[-1], "Polygon exterior ring must be closed"
+        for pt in ring:
+            _assert_valid_lon_lat(pt[0], pt[1])
+
+
+@pytest.fixture(scope="module")
+def client() -> TestClient:
+    app = create_app()
+    with TestClient(app) as tc:
+        yield tc
+
+
+def test_health_and_registry_mount_osint_router(client: TestClient) -> None:
+    """Verify backend/main.py mounts osint_router and activates all 5 OSINT modules."""
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    hdata = health.json()
+    assert hdata["routers"]["osint_http"] is True
+
+    mods_resp = client.get("/api/platform/modules")
+    assert mods_resp.status_code == 200
+    by_id = {m["id"]: m for m in mods_resp.json()["modules"]}
+    for domain_id in ("aviation", "maritime", "satellites", "events", "cyber"):
+        assert domain_id in by_id
+        assert by_id[domain_id]["status"] == "active", f"Module {domain_id} should be active"
+
+
+def test_live_aviation_military_and_area(client: TestClient) -> None:
+    """Verify live military ADS-B, regional area ADS-B, LADD, emergency, and 15s cache."""
+    r_mil = client.get("/api/osint/aircraft", params={"mode": "mil", "force_refresh": "true"})
+    assert r_mil.status_code == 200
+    fc = r_mil.json()
+    assert fc["type"] == "FeatureCollection"
+    assert fc["metadata"]["domain"] == "aviation"
+    assert fc["metadata"]["sources"]["adsb_lol"]["ok"] is True
+    assert len(fc["features"]) > 0, "Expected live global military aircraft from adsb.lol"
+
+    for feat in fc["features"][:50]:
+        assert feat["type"] == "Feature"
+        _assert_valid_geometry(feat["geometry"])
+        props = feat["properties"]
+        assert isinstance(props["hex"], str) and len(props["hex"]) >= 4
+        assert isinstance(props["callsign"], str) and len(props["callsign"]) > 0
+        assert props["is_military"] is True
+        assert props["suggested_rf_hz"] in (11_175_000, 121_500_000, 243_000_000, 1_090_000_000)
+        assert props["source"] == "adsb.lol"
+
+    # Second call should hit SQLite 15s cache
+    r_mil_cached = client.get("/api/osint/aircraft", params={"mode": "mil"})
+    assert r_mil_cached.status_code == 200
+    assert r_mil_cached.json()["metadata"]["cached"] is True
+
+    # Regional area mode around Washington DC (civil + military)
+    r_area = client.get(
+        "/api/osint/aircraft",
+        params={"mode": "area", "lat": 38.89, "lon": -77.03, "dist_nm": 150, "limit": 100},
+    )
+    assert r_area.status_code == 200
+    area_fc = r_area.json()
+    assert area_fc["type"] == "FeatureCollection"
+    assert len(area_fc["features"]) > 0, "Expected live regional aircraft near Washington DC"
+    assert len(area_fc["features"]) <= 100
+    for feat in area_fc["features"][:25]:
+        _assert_valid_geometry(feat["geometry"])
+
+    # LADD mode
+    r_ladd = client.get("/api/osint/aircraft", params={"mode": "ladd", "limit": 50})
+    assert r_ladd.status_code == 200
+    assert r_ladd.json()["metadata"]["sources"]["adsb_lol"]["ok"] is True
+
+    # Emergency mode (may have 0 live emergencies, must return clean 200 FeatureCollection)
+    r_emg = client.get("/api/osint/aircraft", params={"mode": "emergency"})
+    assert r_emg.status_code == 200
+    assert r_emg.json()["type"] == "FeatureCollection"
+    assert r_emg.json()["metadata"]["sources"]["adsb_lol"]["ok"] is True
+
+    # Area mode without coordinates must return 400
+    r_bad = client.get("/api/osint/aircraft", params={"mode": "area"})
+    assert r_bad.status_code == 400
+
+
+def test_live_maritime_ais_vessels(client: TestClient) -> None:
+    """Verify live Digitraffic AIS vessels with static metadata enrichment & honest source telemetry."""
+    resp = client.get("/api/osint/vessels", params={"limit": 500, "force_refresh": "true"})
+    assert resp.status_code == 200
+    fc = resp.json()
+    assert fc["type"] == "FeatureCollection"
+    meta = fc["metadata"]
+    assert meta["domain"] == "maritime"
+    assert meta["sources"]["digitraffic_live"]["ok"] is True
+    assert "aisstream" in meta["sources"]
+    assert "Nordic" in meta["sources"]["digitraffic_live"]["coverage"] or "Baltic" in meta["sources"]["digitraffic_live"]["coverage"]
+    assert 0 < len(fc["features"]) <= 500
+
+    enriched = 0
+    for feat in fc["features"][:100]:
+        _assert_valid_geometry(feat["geometry"])
+        p = feat["properties"]
+        assert isinstance(p["mmsi"], int) and p["mmsi"] > 0
+        assert isinstance(p["name"], str) and len(p["name"]) > 0
+        assert isinstance(p["ship_type"], str) and len(p["ship_type"]) > 0
+        assert isinstance(p["sog_kt"], (int, float)) and 0.0 <= p["sog_kt"] < 102.0
+        assert p["suggested_rf_hz"] in (156_800_000, 2_182_000)
+        assert p["source"] == "digitraffic_live"
+        if p.get("has_metadata"):
+            enriched += 1
+
+    assert enriched > 0, "Expected static vessel metadata enrichment from Digitraffic /vessels"
+
+    # Cache hit + moving_only filter check
+    r_mov = client.get("/api/osint/vessels", params={"limit": 50, "moving_only": "true"})
+    assert r_mov.status_code == 200
+    mov_fc = r_mov.json()
+    assert mov_fc["metadata"]["cached"] is True
+    assert len(mov_fc["features"]) <= 50
+    for feat in mov_fc["features"]:
+        assert feat["properties"]["sog_kt"] >= 0.5
+
+
+def test_live_conflicts_thermal_and_seismic_events(client: TestClient) -> None:
+    """Verify live GDELT 2.0 military/conflict, NASA EONET thermal, and USGS seismic feeds."""
+    for cat, expected_source_key in (
+        ("military", "gdelt_v2_events"),
+        ("thermal", "nasa_eonet"),
+        ("seismic", "usgs_seismic"),
+    ):
+        r = client.get("/api/osint/events", params={"category": cat, "force_refresh": "true"})
+        assert r.status_code == 200
+        fc = r.json()
+        assert fc["type"] == "FeatureCollection"
+        assert fc["metadata"]["sources"][expected_source_key]["ok"] is True
+        assert len(fc["features"]) > 0, f"Expected live real events for category={cat}"
+        for feat in fc["features"][:40]:
+            _assert_valid_geometry(feat["geometry"])
+            p = feat["properties"]
+            assert p["category"] == cat
+            assert isinstance(p["title"], str) and len(p["title"]) > 3
+            assert p["severity"] in {"critical", "high", "medium", "low"}
+            assert isinstance(p["source"], str) and len(p["source"]) > 0
+            assert isinstance(p["timestamp"], str) and "T" in p["timestamp"]
+            assert isinstance(p["count"], int) and p["count"] >= 1
+            _assert_valid_lon_lat(p["lon"], p["lat"])
+
+    # Combined ?category=all must hit cache and include all 3 live categories
+    r_all = client.get("/api/osint/events", params={"category": "all"})
+    assert r_all.status_code == 200
+    all_fc = r_all.json()
+    assert all_fc["metadata"]["cached"] is True
+    by_cat = all_fc["metadata"]["by_category"]
+    assert by_cat["military"] > 0
+    assert by_cat["thermal"] > 0
+    assert by_cat["seismic"] > 0
+
+
+def test_live_satellites_sgp4_and_iss_ground_track(client: TestClient) -> None:
+    """Verify live CelesTrak OMM + SGP4 propagation across all 4 groups and ISS 90-min track."""
+    r = client.get("/api/osint/satellites", params={"group": "all", "force_refresh": "true"})
+    assert r.status_code == 200
+    fc = r.json()
+    assert fc["type"] == "FeatureCollection"
+    meta = fc["metadata"]
+    assert meta["domain"] == "satellites"
+    assert len(fc["features"]) >= 100, "Expected 100+ live propagated satellites across 4 CelesTrak groups"
+
+    for grp in ("stations", "military", "weather", "amateur"):
+        assert meta["sources"][f"celestrak_{grp}"]["ok"] is True
+        assert meta["by_group"][grp] > 0
+
+    iss = None
+    for feat in fc["features"]:
+        _assert_valid_geometry(feat["geometry"])
+        p = feat["properties"]
+        assert isinstance(p["norad_id"], int) and p["norad_id"] > 0
+        assert p["altitude_km"] > 80.0
+        assert p["velocity_kms"] > 0.5
+        assert p["footprint_radius_km"] > 500.0
+        assert p["suggested_rf_hz"] > 0
+        assert p["satnogs_db_url"] == f"https://db.satnogs.org/satellite/{p['norad_id']}"
+        if p["norad_id"] == 25544:
+            iss = p
+
+    assert iss is not None, "ISS (NORAD 25544) must be present in live CelesTrak stations catalog"
+    assert 330.0 <= iss["altitude_km"] <= 480.0, f"Unexpected ISS altitude: {iss['altitude_km']} km"
+    assert 7.3 <= iss["velocity_kms"] <= 7.9, f"Unexpected ISS velocity: {iss['velocity_kms']} km/s"
+
+    # 90-minute predicted orbital ground-track for ISS (25544)
+    rt = client.get("/api/osint/satellites/25544/track", params={"minutes": 90, "step_sec": 60})
+    assert rt.status_code == 200
+    tfc = rt.json()
+    assert tfc["type"] == "FeatureCollection"
+    assert tfc["metadata"]["norad_id"] == 25544
+    assert tfc["metadata"]["sample_count"] >= 90
+
+    track_feats = [f for f in tfc["features"] if f["properties"].get("kind") == "ground_track"]
+    pos_feats = [f for f in tfc["features"] if f["properties"].get("kind") == "current_position"]
+    assert len(track_feats) >= 1
+    assert len(pos_feats) == 1
+    for feat in tfc["features"]:
+        _assert_valid_geometry(feat["geometry"])
+    for tf in track_feats:
+        assert tf["geometry"]["type"] == "LineString"
+
+    # Unknown NORAD ID should return 404 cleanly
+    r_404 = client.get("/api/osint/satellites/999999999/track")
+    assert r_404.status_code == 404
+
+
+def test_live_submarine_cables_infra(client: TestClient) -> None:
+    """Verify live TeleGeography submarine cable GeoJSON + landing points + search."""
+    r = client.get("/api/osint/cables", params={"force_refresh": "true"})
+    assert r.status_code == 200
+    fc = r.json()
+    assert fc["type"] == "FeatureCollection"
+    meta = fc["metadata"]
+    assert meta["domain"] == "infra"
+    assert meta["sources"]["telegeography_cables"]["ok"] is True
+    assert meta["cable_count"] >= 400, f"Expected 400+ live submarine cables, got {meta['cable_count']}"
+
+    for feat in fc["features"][:100]:
+        _assert_valid_geometry(feat["geometry"])
+        p = feat["properties"]
+        assert p["kind"] == "submarine_cable"
+        assert isinstance(p["name"], str) and len(p["name"]) > 0
+        assert p["source"] == "telegeography_submarinecablemap"
+
+    # Cached search filter + landing points
+    r_lp = client.get(
+        "/api/osint/cables",
+        params={"q": "atlantic", "include_landing_points": "true"},
+    )
+    assert r_lp.status_code == 200
+    lp_fc = r_lp.json()
+    assert lp_fc["metadata"]["cached"] is True
+    assert lp_fc["metadata"]["cable_count"] > 0
+
+
+def test_osint_summary_all_five_domains_live(client: TestClient) -> None:
+    """Verify GET /api/osint/summary reports all 5 domains healthy and non-empty."""
+    r = client.get("/api/osint/summary")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["status"] == "ok"
+    assert data["domains_total"] == 5
+    assert data["domains_healthy"] == 5
+    assert data["total_live_entities"] > 500
+    for key in ("aviation", "maritime", "events", "satellites", "cables"):
+        assert data["domains"][key]["ok"] is True
+        assert data["domains"][key]["count"] > 0
